@@ -10,12 +10,13 @@ use std::{
 use wyrmchime::{
     audio::Source,
     audio::{self, Devices, Engine, Settings},
+    keys::Keys,
     net::{
         files::{self, Job, Token, Transfer},
         Network,
     },
     screen::Capture,
-    server::{Person, Room, CAM, CAMERA, MUTE, RECEIVES, SCREEN},
+    server::{Person, Room, CAM, CAMERA, LOBBY, MUTE, RECEIVES, SCREEN},
     video::{
         self,
         camera::Camera,
@@ -139,6 +140,12 @@ pub struct View {
     pub deaf: bool,
     pub away: bool,
     pub testing: bool,
+    /// The push-to-talk key or button is held.
+    pub talking: bool,
+    /// Keys are visible while another window is active.
+    pub everywhere: bool,
+    /// Number of the recording and its key, none after Escape.
+    pub recorded: (u32, Option<u16>),
     pub speaking: HashMap<u8, Instant>,
     pub gains: HashMap<u8, f32>,
     pub level: f32,
@@ -212,6 +219,8 @@ impl View {
 }
 pub enum Action {
     Connect(Profile),
+    /// Out of the call, but still connected.
+    HangUp,
     Leave,
     Send(Vec<u8>),
     /// Files for the room (0) or one person.
@@ -228,6 +237,8 @@ pub enum Action {
     Deaf,
     Away,
     Hold(bool),
+    /// Wait for the next key. 0 stops waiting.
+    Record(u32),
     Apply(Settings),
     Refresh,
     Test(bool),
@@ -306,6 +317,11 @@ struct Call {
     v: View,
     profile: Profile,
     held: bool,
+    keys: Keys,
+    /// The key is down, and when that was last checked.
+    pressed: bool,
+    checked: Instant,
+    recording: u32,
     sequence: u16,
     requested: bool,
 }
@@ -487,6 +503,8 @@ impl Call {
             muted: true,
             devices: self.v.devices.clone(),
             cameras: self.v.cameras.clone(),
+            everywhere: self.v.everywhere,
+            recorded: self.v.recorded,
             ..Default::default()
         };
     }
@@ -502,6 +520,37 @@ impl Call {
             }
             Err(e) => self.v.audio_error = e.to_string(),
         }
+    }
+    fn in_call(&self) -> bool {
+        self.v.ready && self.v.room != LOBBY
+    }
+    /// Outside a call the microphone closes once nothing needs it any more.
+    fn rest(&mut self) {
+        if !self.in_call() && !self.v.testing && self.sound.is_none() {
+            self.engine = None;
+            self.v.level = 0.;
+        }
+    }
+    fn keyboard(&mut self) {
+        if self.checked.elapsed() < Duration::from_millis(8) {
+            return;
+        }
+        self.checked = Instant::now();
+        if self.recording != 0 {
+            if let Some(key) = self.keys.recorded() {
+                self.v.recorded = (self.recording, key);
+                self.recording = 0;
+            }
+        }
+        // Looks at the keyboard only when it matters.
+        let s = &self.profile.settings;
+        self.pressed = s.ptt
+            && self.recording == 0
+            && self.v.ready
+            && self.v.room != LOBBY
+            && !self.v.muted
+            && self.keys.down(s.ptt_key);
+        self.v.talking = self.held || self.pressed;
     }
     fn receive(&self) {
         let on = self.profile.video.receive;
@@ -526,6 +575,10 @@ impl Call {
                     false,
                 ));
             }
+            HangUp => {
+                let name = self.profile.name.as_bytes();
+                self.send([&[3, LOBBY][..], name].concat())
+            }
             Leave => self.disconnect(),
             Send(d) => self.send(d),
             Files(paths, to) => {
@@ -548,7 +601,13 @@ impl Call {
                     t.cancel.store(true, std::sync::atomic::Ordering::Relaxed)
                 }
             }
-            Sound(s) => self.sound = s,
+            Sound(s) => {
+                if s.is_some() && self.engine.is_none() {
+                    self.open_audio(sys)
+                }
+                self.sound = s;
+                self.rest();
+            }
             Save(f, path) => {
                 let job = Job::Download(Some(path));
                 if let Some(t) = self
@@ -573,9 +632,18 @@ impl Call {
                 self.state()
             }
             Hold(b) => self.held = b,
+            Record(n) => {
+                self.recording = n;
+                if n != 0 {
+                    self.keys.record()
+                }
+                self.v.everywhere = self.keys.global();
+            }
             Apply(settings) => {
                 self.profile.settings = settings;
-                self.open_audio(sys);
+                if self.in_call() {
+                    self.open_audio(sys)
+                }
                 self.held = false;
                 if let Some(e) = &mut self.engine {
                     e.gains = self.v.gains.clone()
@@ -592,6 +660,7 @@ impl Call {
                     self.open_audio(sys)
                 }
                 self.v.testing = b;
+                self.rest();
                 if b {
                     self.v.muted = true;
                     self.state()
@@ -664,12 +733,7 @@ impl Call {
                     text(d)
                 };
             }
-            1 => {
-                self.open_audio(sys);
-                let mut m = vec![3, 1];
-                m.extend(self.profile.name.as_bytes());
-                self.send(m)
-            }
+            1 => self.action(Action::HangUp, sys),
             2 if d.len() >= 5 && self.v.room == d[1] && self.v.people.contains_key(&d[0]) => {
                 self.v.speaking.insert(d[0], Instant::now());
                 if let Some(e) = &mut self.engine {
@@ -702,8 +766,19 @@ impl Call {
                     self.v.watching = false;
                     self.cap = None;
                     self.requested = false;
-                    if let Some(e) = &mut self.engine {
+                    if d[1] == LOBBY {
+                        // The microphone is only open during a call.
+                        self.engine = None;
+                        self.v.audio_error.clear();
+                        self.v.level = 0.;
+                        self.v.testing = false;
+                        self.v.muted = true;
+                        self.held = false;
+                        self.state();
+                    } else if let Some(e) = &mut self.engine {
                         e.clear()
+                    } else {
+                        self.open_audio(sys)
                     }
                 }
                 if self.v.room == d[1] {
@@ -914,6 +989,7 @@ impl Call {
         }
         self.video();
         self.send_files();
+        self.keyboard();
         if let (Some(e), Some(sys)) = (&mut self.engine, sys) {
             let permitted = self
                 .v
@@ -921,11 +997,12 @@ impl Call {
                 .get(&self.v.me)
                 .is_some_and(|p| p.rights & MUTE == 0);
             let talk = self.v.ready
+                && self.v.room != LOBBY
                 && permitted
                 && !self.v.muted
                 && !self.v.deaf
                 && !self.v.away
-                && (!e.settings.ptt || self.held);
+                && (!e.settings.ptt || self.v.talking);
             let result = e.step(sys, !self.v.deaf, talk, self.v.testing);
             self.v.level = e.level;
             self.v.played = e.played;
@@ -989,10 +1066,15 @@ fn worker(
             ..Default::default()
         },
         held: false,
+        keys: Keys::default(),
+        pressed: false,
+        checked: Instant::now(),
+        recording: 0,
         sequence: 0,
         requested: false,
     };
     call.action(Action::Refresh, sys.as_ref());
+    call.v.everywhere = call.keys.global();
     let mut last = Instant::now();
     loop {
         for a in rx.try_iter() {
@@ -1007,7 +1089,7 @@ fn worker(
             last = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(
-            if call.net.is_some() || call.engine.is_some() || call.preview {
+            if call.net.is_some() || call.engine.is_some() || call.preview || call.recording != 0 {
                 2
             } else {
                 15

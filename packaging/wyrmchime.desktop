@@ -8,5 +8,5 @@ Comment[de]=Sprach- und Textchat für deine Spielrunde
 Exec=wyrmchime
 Icon=wyrmchime
 StartupWMClass=wyrmchime
-Categories=Network;Chat;Audio;
+Categories=Network;Chat;
 Terminal=false

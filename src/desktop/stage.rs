@@ -1,7 +1,7 @@
 //! Pictures: camera tiles, the shared screen, and the dialogs around them.
 use super::*;
 use std::collections::HashMap;
-use wyrmchime::server::{AGREES, CAM, CAMERA, NO_VIDEO, SCREEN};
+use wyrmchime::server::{AGREES, CAM, CAMERA, NO_SCRIBE, NO_VIDEO, SCREEN};
 use wyrmchime::video::{scenes, viewer::Source, Background, Shape};
 
 /// The own camera, which never travels through the server first.
@@ -259,6 +259,9 @@ impl App {
         }
     }
     pub fn camera_button(&mut self, ui: &mut Ui) {
+        if !self.in_call() {
+            return;
+        }
         let locked = self.me().rights & NO_VIDEO != 0;
         let b = if self.v.camera {
             icon_btn(icons::VIDEO, "Kamera ausschalten", Tone::On)
@@ -310,12 +313,7 @@ impl App {
         {
             self.session.act(Action::Share(false))
         }
-        if ui
-            .add(icon_btn(icons::LOG_OUT, "Verlassen", Tone::Off))
-            .clicked()
-        {
-            self.session.act(Action::Leave)
-        }
+        self.leave_button(ui, false);
         let (r, _) = ui.allocate_exact_size(
             vec2((ui.available_width() - 10.).max(1.), 40.),
             Sense::hover(),
@@ -694,7 +692,7 @@ impl App {
     }
     pub fn transcript(&mut self, ui: &mut Ui) {
         let running = self.v.transcript == 1;
-        let member = self.me().rank() >= 1;
+        let allowed = self.me().scribes();
         if !running && self.v.lines.is_empty() {
             let h = ui.available_height();
             ui.vertical_centered(|ui| {
@@ -702,7 +700,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(52., 52.), Sense::hover());
                 ui.painter().circle_filled(r.center(), 26., SIDE);
                 symbol(ui.painter(), r.center(), icons::CAPTIONS, 24., GOLD);
-                ui.label(title("Mitschrift", 22.));
+                ui.label(title("Mitschrift", 19.));
                 if self.v.transcript == 2 {
                     hint(ui, "Der Server lädt gerade das Sprachmodell. Das passiert nur einmal.");
                     ui.add(Spinner::new().color(GOLD));
@@ -711,8 +709,8 @@ impl App {
                 hint(ui, "Der Server schreibt mit, wer was sagt: jede Stimme einzeln, mit Namen und Uhrzeit. Nur wer zustimmt, wird mitgeschrieben. Nichts davon wird auf dem Server gespeichert.");
                 ui.add_space(6.);
                 if ui
-                    .add_enabled(member, btn(icons::CAPTIONS, "Mitschrift starten", Tone::Primary))
-                    .on_disabled_hover_text(t("Die Mitschrift können nur Mitglieder starten und beenden."))
+                    .add_enabled(allowed, btn(icons::CAPTIONS, "Mitschrift starten", Tone::Primary))
+                    .on_disabled_hover_text(t(NO_SCRIBE))
                     .clicked()
                 {
                     self.session.act(Action::Send(vec![22, 1]))
@@ -733,11 +731,11 @@ impl App {
                 let b = if wide { btn } else { icon_btn };
                 if running {
                     let stop = b(icons::SQUARE, "Beenden", Tone::Off);
-                    if ui.add_enabled(member, stop).clicked() {
+                    if ui.add_enabled(allowed, stop).clicked() {
                         self.session.act(Action::Send(vec![22, 0]))
                     }
                 } else if ui
-                    .add_enabled(member, b(icons::CAPTIONS, "Neu starten", Tone::Primary))
+                    .add_enabled(allowed, b(icons::CAPTIONS, "Neu starten", Tone::Primary))
                     .clicked()
                 {
                     self.session.act(Action::Send(vec![22, 1]))

@@ -1,7 +1,8 @@
 use super::*;
 use wyrmchime::audio::Settings;
 use wyrmchime::server::{
-    room_lock, Room, ACTIONS, AGREES, CAMERA, NO_COUNCIL, NO_GAME, NO_VIDEO, ROLES, SILENT,
+    room_lock, Guest, Room, ACTIONS, AGREES, CAMERA, LOBBY, NO_COUNCIL, NO_GAME, NO_VIDEO, ROLES,
+    SCRIBES, SILENT,
 };
 
 const DEFAULT: &str = "Systemstandard";
@@ -25,6 +26,7 @@ fn room_icon(id: u8) -> &'static str {
         1 => icons::BEER,
         2 => icons::SWORDS,
         3 => icons::LANDMARK,
+        LOBBY => icons::MESSAGE_CIRCLE,
         _ => icons::DOOR_OPEN,
     }
 }
@@ -35,6 +37,27 @@ fn role_icon(rank: i32) -> Option<(&'static str, Color32)> {
         2 => Some((icons::SHIELD, MINT)),
         _ => None,
     }
+}
+/// Someone in another room: name and role are known, nothing else.
+pub fn seen(g: &Guest) -> Person {
+    Person {
+        uid: g.uid,
+        rights: g.rights,
+        name: g.name.clone(),
+        ..Default::default()
+    }
+}
+/// A name on its way to another room.
+struct Dragged {
+    id: u8,
+    from: u8,
+    person: Person,
+}
+fn may_enter(p: &Person, id: u8, r: &Room) -> bool {
+    p.rank() >= r.rank && p.rights & room_lock(id) == 0
+}
+fn manages(me: &Person, p: &Person) -> bool {
+    me.rank() >= 2 && me.rank() > p.rank()
 }
 impl App {
     pub fn meeting(&mut self, ui: &mut Ui) {
@@ -160,6 +183,8 @@ impl App {
             );
             let (state, color) = if self.v.away {
                 (t("Abwesend"), GOLD)
+            } else if !self.in_call() {
+                (t("Nicht im Gespräch"), DIM)
             } else if live {
                 (t("Du sprichst"), MINT)
             } else if self.v.muted {
@@ -193,14 +218,7 @@ impl App {
             self.camera_button(ui);
             self.status_buttons(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let leave = if wide {
-                    btn(icons::LOG_OUT, "Verlassen", Tone::Off)
-                } else {
-                    icon_btn(icons::LOG_OUT, "Verlassen", Tone::Off)
-                };
-                if ui.add(leave).clicked() {
-                    self.session.act(Action::Leave)
-                }
+                self.leave_button(ui, wide);
                 if ui
                     .add(icon_btn(
                         icons::PICTURE_IN_PICTURE_2,
@@ -236,6 +254,9 @@ impl App {
         if ui.add(icon_btn(icon, label, tone)).clicked() {
             self.session.act(Action::Away)
         }
+        if !self.in_call() {
+            return;
+        }
         if self.v.source == self.v.me {
             if ui
                 .add(icon_btn(icons::MONITOR_OFF, "Freigabe beenden", Tone::On))
@@ -266,12 +287,7 @@ impl App {
                 self.status_buttons(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(icon_btn(icons::LOG_OUT, "Verlassen", Tone::Off))
-                    .clicked()
-                {
-                    self.session.act(Action::Leave)
-                }
+                self.leave_button(ui, false)
             });
         });
     }
@@ -294,7 +310,7 @@ impl App {
                         r.left_top() + vec2(0., 12.),
                         w,
                         &self.room_name(),
-                        serif(21.),
+                        bold(18.),
                         TEXT,
                     );
                     line(
@@ -329,7 +345,11 @@ impl App {
                     }
                 });
                 ui.add_space(2.);
-                let who = format!("{} · {}", t("Leute"), self.v.people.len());
+                let who = format!(
+                    "{} · {}",
+                    t("Leute"),
+                    self.v.rooms.values().map(|r| r.people.len()).sum::<usize>()
+                );
                 let mut tabs = vec!["Chat", who.as_str()];
                 if self.v.transcript != 3 {
                     tabs.push("Mitschrift")
@@ -354,7 +374,7 @@ impl App {
                 r.left_top() + vec2(2., 13.),
                 r.width(),
                 "Wyrmchime",
-                serif(22.),
+                bold(19.),
                 TEXT,
             );
             line(
@@ -369,44 +389,221 @@ impl App {
         ui.add_space(10.);
         self.places(ui);
     }
-    /// Rooms and the people in this one.
+    /// All rooms and who is in them.
     fn places(&mut self, ui: &mut Ui) {
         ScrollArea::vertical()
             .id_salt("left")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                eyebrow(ui, "SPRACHRÄUME");
                 ui.spacing_mut().item_spacing.y = 3.;
                 let me = self.me();
-                for (&id, r) in &self.v.rooms {
-                    if self.room_row(ui, id, r, &me) {
-                        let mut m = vec![3, id];
-                        m.extend(self.profile.name.as_bytes());
-                        self.session.act(Action::Send(m));
+                let rooms = self.v.rooms.clone();
+                if let Some(r) = rooms.get(&LOBBY) {
+                    self.place(ui, LOBBY, r, &me)
+                }
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    eyebrow(ui, "SPRACHRÄUME");
+                    if me.rank() >= 3 {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
+                        let at = Rect::from_center_size(
+                            rect.right_center() - vec2(17., 0.),
+                            vec2(28., 28.),
+                        );
+                        if small_btn(ui, at, icons::PLUS, "Neuer Raum", GOLD) {
+                            self.show(Dialog::NewRoom)
+                        }
                     }
+                });
+                for (&id, r) in rooms.range(..LOBBY) {
+                    self.place(ui, id, r, &me)
                 }
-                ui.add_space(14.);
-                eyebrow(ui, &format!("{} · {}", t("IM RAUM"), self.v.people.len()));
-                ui.add_space(3.);
-                let mut open = None;
-                for (&id, p) in &self.v.people {
-                    if self.person_row(ui, id, p, false).clicked() {
-                        open = Some(id)
-                    }
-                }
-                if let Some(id) = open {
-                    self.show(Dialog::Person(id))
-                }
+                self.carried(ui.ctx());
             });
     }
-    /// True if the person wants to go there.
-    fn room_row(&self, ui: &mut Ui, id: u8, r: &Room, me: &Person) -> bool {
+    /// One room with its people. Names can be dropped anywhere on it.
+    fn place(&mut self, ui: &mut Ui, id: u8, r: &Room, me: &Person) {
+        let top = ui.cursor().min;
+        let width = ui.available_width();
+        self.room_row(ui, id, r, me);
+        for g in &r.people {
+            let near = self.v.people.get(&g.id).filter(|_| id == self.v.room);
+            let p = near.cloned().unwrap_or_else(|| seen(g));
+            let own = g.id == self.v.me;
+            let resp = self.person_row(ui, g.id, &p, Some(own || manages(me, &p)));
+            if own || manages(me, &p) {
+                resp.dnd_set_drag_payload(Dragged {
+                    id: g.id,
+                    from: id,
+                    person: p.clone(),
+                });
+            }
+            if resp.clicked() {
+                self.show(Dialog::Person(g.id))
+            }
+            resp.context_menu(|ui| {
+                ui.set_width(330.);
+                ui.spacing_mut().item_spacing.y = 1.;
+                let max = ui.ctx().content_rect().height() - 40.;
+                ScrollArea::vertical()
+                    .max_height(max)
+                    .min_scrolled_height(max)
+                    .show(ui, |ui| self.person_menu(ui, g.id, id, &p, me));
+            });
+        }
+        let area = Rect::from_min_max(top, pos2(top.x + width, ui.min_rect().bottom()));
+        let zone = ui.interact(area, ui.scope_id().with(("place", id)), Sense::hover());
+        if let Some(d) = zone.dnd_hover_payload::<Dragged>() {
+            if d.from != id {
+                let color = if may_enter(&d.person, id, r) {
+                    MINT
+                } else {
+                    RED
+                };
+                ui.painter()
+                    .rect_stroke(area, 9, Stroke::new(1.5, color), StrokeKind::Inside);
+            }
+        }
+        if let Some(d) = zone.dnd_release_payload::<Dragged>() {
+            if d.from != id {
+                self.relocate(d.id, d.person.uid, id)
+            }
+        }
+    }
+    fn relocate(&mut self, who: u8, uid: i64, room: u8) {
+        if who == self.v.me {
+            let m = [&[3, room][..], self.profile.name.as_bytes()].concat();
+            self.session.act(Action::Send(m))
+        } else {
+            self.send(7, &format!("raum{room} {uid}"))
+        }
+    }
+    /// The name under the pointer while it is being dragged.
+    fn carried(&self, ctx: &Context) {
+        let Some(d) = DragAndDrop::payload::<Dragged>(ctx) else {
+            return;
+        };
+        let Some(at) = ctx.pointer_interact_pos() else {
+            return;
+        };
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("carried")));
+        let r = Rect::from_min_size(at + vec2(10., 6.), vec2(180., 34.));
+        p.rect(r, 10, TILE, Stroke::new(1., MINT), StrokeKind::Inside);
+        let left = r.left_center();
+        avatar(
+            &p,
+            left + vec2(19., 0.),
+            11.,
+            &d.person.name,
+            d.person.uid,
+            false,
+        );
+        line(
+            &p,
+            left + vec2(38., 0.),
+            132.,
+            &d.person.name,
+            bold(13.5),
+            TEXT,
+        );
+    }
+    fn person_menu(&mut self, ui: &mut Ui, id: u8, room: u8, p: &Person, me: &Person) {
+        let own = id == self.v.me;
+        let label = if own {
+            "Deine Rolle und Rechte"
+        } else {
+            "Profil öffnen"
+        };
+        if entry(ui, icons::USER, label, TEXT) {
+            self.show(Dialog::Person(id))
+        }
+        if !own
+            && room == self.v.room
+            && entry(ui, icons::MESSAGE_CIRCLE, "Private Nachricht", TEXT)
+        {
+            self.dm = id;
+            self.show_rooms = false;
+            self.focus_chat = true;
+        }
+        let allowed = manages(me, p);
+        if allowed {
+            for (bit, icon, lock, free) in [
+                (
+                    MUTE,
+                    icons::MIC_OFF,
+                    ("Mikrofon sperren", "stumm"),
+                    ("Mikrofon freigeben", "sprechen"),
+                ),
+                (
+                    SILENT,
+                    icons::BAN,
+                    ("Chat sperren", "chatstop"),
+                    ("Chat freigeben", "chat"),
+                ),
+                (
+                    NO_VIDEO,
+                    icons::VIDEO_OFF,
+                    ("Video sperren", "videostop"),
+                    ("Video freigeben", "video"),
+                ),
+                (
+                    SCRIBES,
+                    icons::CAPTIONS,
+                    ("Mitschrift erlauben", "schreiber"),
+                    ("Mitschrift verbieten", "keinschreiber"),
+                ),
+            ] {
+                // Admins may always write, and only they can hand it out.
+                if bit == SCRIBES && (me.rank() < 3 || p.rank() >= 3) {
+                    continue;
+                }
+                let (label, op) = if p.rights & bit != 0 { free } else { lock };
+                if entry(ui, icon, label, TEXT) {
+                    self.send(7, &format!("{op} {}", p.uid))
+                }
+            }
+            if entry(ui, icons::LOG_OUT, "Vom Server trennen", RED) {
+                self.send(7, &format!("kick {}", p.uid))
+            }
+        }
+        if allowed && me.rank() >= 3 {
+            if entry(ui, icons::BAN, "Identität sperren", RED) {
+                self.show(Dialog::Ban(id))
+            }
+            ui.add_space(6.);
+            hint(ui, "Rolle");
+            let now = p.rank() as usize;
+            let roles = &ROLES[..me.rank().min(4) as usize];
+            if let Some(i) = segments(ui, roles, Some(now)).filter(|i| *i != now) {
+                let role = ["gast", "mitglied", "moderator", "admin"][i];
+                self.send(7, &format!("{role} {}", p.uid));
+                ui.close()
+            }
+        }
+        if allowed || own {
+            ui.add_space(6.);
+            hint(ui, "Verschieben nach");
+            let rooms = self.v.rooms.clone();
+            for (&to, r) in rooms.range(LOBBY..).chain(rooms.range(..LOBBY)) {
+                if to != room
+                    && may_enter(p, to, r)
+                    && entry(ui, room_icon(to), &shown_room(to, r), TEXT)
+                {
+                    self.relocate(id, p.uid, to)
+                }
+            }
+        }
+    }
+    fn room_row(&mut self, ui: &mut Ui, id: u8, r: &Room, me: &Person) {
         let selected = id == self.v.room;
-        let allowed = me.rank() >= r.rank && me.rights & room_lock(id) == 0;
+        let allowed = may_enter(me, id, r);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
         resp.widget_info(|| WidgetInfo::selected(Role::Button, allowed, selected, &r.name));
+        let inside = ui.rect_contains_pointer(rect);
         let p = ui.painter();
-        if selected || resp.hovered() || resp.has_focus() {
+        if selected || inside || resp.has_focus() {
             let fill = if selected {
                 GOLD.gamma_multiply(0.14)
             } else {
@@ -422,17 +619,12 @@ impl App {
             DIM.gamma_multiply(0.7)
         };
         let mid = rect.center().y;
-        symbol(
-            p,
-            pos2(rect.left() + 20., mid),
-            room_icon(id),
-            18.,
-            if selected {
-                GOLD
-            } else {
-                fg.gamma_multiply(0.8)
-            },
-        );
+        let faded = if selected {
+            GOLD
+        } else {
+            fg.gamma_multiply(0.8)
+        };
+        symbol(p, pos2(rect.left() + 20., mid), room_icon(id), 18., faded);
         line(
             p,
             pos2(rect.left() + 40., mid),
@@ -445,18 +637,42 @@ impl App {
             },
             fg,
         );
-        if !allowed {
+        let deletes = me.rank() >= 3 && id != LOBBY;
+        if deletes && inside && !DragAndDrop::has_any_payload(ui.ctx()) {
+            let at = Rect::from_center_size(pos2(rect.right() - 20., mid), vec2(30., 30.));
+            if small_btn(ui, at, icons::TRASH_2, "Raum löschen", RED) {
+                self.show(Dialog::DropRoom(id))
+            }
+        } else if !allowed {
             symbol(p, pos2(rect.right() - 18., mid), icons::LOCK, 14., DIM);
-        } else if r.count > 0 {
+        } else if !r.people.is_empty() {
+            let color = if selected { GOLD } else { DIM };
             symbol(p, pos2(rect.right() - 34., mid), icons::USERS, 13., DIM);
             p.text(
                 pos2(rect.right() - 12., mid),
                 Align2::RIGHT_CENTER,
-                r.count,
+                r.people.len(),
                 bold(12.5),
-                if selected { GOLD } else { DIM },
+                color,
             );
         }
+        resp.context_menu(|ui| {
+            ui.set_width(200.);
+            ui.spacing_mut().item_spacing.y = 1.;
+            if selected {
+                hint(ui, "Du bist in diesem Raum.");
+            } else if !allowed {
+                hint(ui, "Dieser Raum ist für dich gesperrt.");
+            } else if entry(ui, icons::LOG_IN, "Beitreten", TEXT) {
+                self.relocate(self.v.me, me.uid, id)
+            }
+            if me.rank() >= 3 && entry(ui, icons::PLUS, "Neuer Raum", TEXT) {
+                self.show(Dialog::NewRoom)
+            }
+            if deletes && entry(ui, icons::TRASH_2, "Raum löschen", RED) {
+                self.show(Dialog::DropRoom(id))
+            }
+        });
         let role = ROLES.get(r.rank as usize).copied().unwrap_or("?");
         let tip = if me.rights & room_lock(id) != 0 {
             t("Dieser Raum ist für dich gesperrt.").to_owned()
@@ -466,23 +682,25 @@ impl App {
             t("Offen für alle").to_owned()
         };
         let resp = resp.on_hover_text(tip);
-        if allowed {
-            resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected
-        } else {
-            false
+        if allowed && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+            self.relocate(self.v.me, me.uid, id)
         }
     }
-    pub fn person_row(&self, ui: &mut Ui, id: u8, p: &Person, small: bool) -> Response {
+    /// `drag` is None in the compact window, where names are only shown.
+    pub fn person_row(&self, ui: &mut Ui, id: u8, p: &Person, drag: Option<bool>) -> Response {
         let live = self.active(id);
-        let h = if small { 32. } else { 46. };
+        let small = drag.is_none();
+        let indent = if small { 0. } else { 22. };
+        let h = if small { 32. } else { 34. };
         let (rect, resp) = ui.allocate_exact_size(
             vec2(ui.available_width(), h),
-            if small {
-                Sense::hover()
-            } else {
-                Sense::click()
+            match drag {
+                None => Sense::hover(),
+                Some(false) => Sense::click(),
+                Some(true) => Sense::click_and_drag(),
             },
         );
+        let rect = rect.with_min_x(rect.left() + indent);
         if !small {
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &p.name));
         }
@@ -490,7 +708,7 @@ impl App {
         if !small && (resp.hovered() || resp.has_focus()) {
             paint.rect_filled(rect, 9, TILE);
         }
-        let radius = if small { 11. } else { 16. };
+        let radius = 11.;
         let mid = rect.center().y;
         let at = pos2(rect.left() + radius + 5., mid);
         avatar(paint, at, radius, &p.name, p.uid, live);
@@ -498,10 +716,14 @@ impl App {
         let mut x = rect.right() - 14.;
         let gone = p.state & 4 != 0;
         for (show, icon, color) in [
-            (p.state & 2 != 0, icons::HEADPHONE_OFF, RED),
+            (
+                self.in_call() && p.state & 2 != 0,
+                icons::HEADPHONE_OFF,
+                RED,
+            ),
             (p.rights & MUTE != 0, icons::BAN, RED),
             (
-                p.state & 1 != 0 && p.rights & MUTE == 0,
+                self.in_call() && p.state & 1 != 0 && p.rights & MUTE == 0,
                 icons::MIC_OFF,
                 DIM,
             ),
@@ -522,7 +744,7 @@ impl App {
         let left = at.x + radius + 10.;
         let role = role_icon(p.rank());
         let room = x - left + 6. - if role.is_some() { 22. } else { 0. };
-        let y = if small { mid } else { mid - 8. };
+        let y = mid;
         let color = if live {
             MINT
         } else if gone {
@@ -534,8 +756,12 @@ impl App {
             paint,
             pos2(left, y),
             room,
-            &p.name,
-            bold(if small { 13.5 } else { 14. }),
+            &if id == self.v.me {
+                format!("{} ({})", p.name, t("Du"))
+            } else {
+                p.name.clone()
+            },
+            bold(13.5),
             color,
         );
         if let Some((icon, c)) = role {
@@ -544,34 +770,18 @@ impl App {
         if small {
             return resp;
         }
-        let state = if p.rights & MUTE != 0 {
-            "Mikrofon gesperrt"
-        } else if gone {
-            "Abwesend"
-        } else if p.state & 2 != 0 {
-            "Ton aus"
-        } else if p.state & 1 != 0 {
-            "Stumm"
-        } else if live {
-            "Spricht"
-        } else {
-            "Hört zu"
-        };
-        let sub = if id == self.v.me {
-            format!("{} · {}", t("Du"), t(state))
-        } else {
-            t(state).to_owned()
-        };
-        line(
-            paint,
-            pos2(left, mid + 9.),
-            x - left,
-            &sub,
-            FontId::proportional(12.),
-            if live { MINT } else { DIM },
-        );
         resp.on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("{} · {} #{}", t(p.role()), t("Nutzer"), p.uid))
+            .on_hover_text(format!(
+                "{} · {} #{}{}",
+                t(p.role()),
+                t("Nutzer"),
+                p.uid,
+                if drag == Some(true) {
+                    format!("\n{}", t("Zum Verschieben auf einen Raum ziehen"))
+                } else {
+                    String::new()
+                }
+            ))
     }
     fn banner(&mut self, ui: &mut Ui) {
         let h = 148.;
@@ -592,7 +802,7 @@ impl App {
             base - vec2(0., 42.),
             rect.width() - 190.,
             &self.room_name(),
-            serif(32.),
+            bold(28.),
             TEXT,
         );
         p.text(
@@ -756,10 +966,14 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(52., 52.), Sense::hover());
                 ui.painter().circle_filled(r.center(), 26., SIDE);
                 symbol(ui.painter(), r.center(), icons::MESSAGE_CIRCLE, 24., GOLD);
-                ui.label(title("Willkommen in der Runde", 22.));
+                ui.label(title("Willkommen in der Runde", 19.));
                 hint(
                     ui,
-                    "Schreib dem Raum oder klicke links auf einen Namen für eine private Nachricht.",
+                    if self.in_call() {
+                        "Schreib dem Raum oder klicke links auf einen Namen für eine private Nachricht."
+                    } else {
+                        "Hier wird nur geschrieben. Zum Reden wähle einen Sprachraum."
+                    },
                 );
             });
             return;
@@ -882,6 +1096,7 @@ impl App {
             self.tab = i
         }
         ui.add_space(8.);
+        let mut record = None;
         let s = &mut self.profile.settings;
         match self.tab {
             0 => {
@@ -889,9 +1104,40 @@ impl App {
                 ui.add_space(4.);
                 let v = format!("{:.0} %", s.gain * 100.);
                 slide(ui, "Verstärkung", v, Slider::new(&mut s.gain, 0.0..=3.0));
-                switch(ui, &mut s.ptt, "Push-to-Talk mit F8");
+                switch(ui, &mut s.ptt, "Push-to-Talk");
                 if s.ptt {
-                    hint(ui, "F8 wirkt nur, solange das Wyrmchime-Fenster aktiv ist.");
+                    let waiting = self.recording != 0;
+                    ui.horizontal(|ui| {
+                        let cap = if waiting { "…" } else { &s.ptt_name };
+                        key_cap(ui, cap, waiting);
+                        let b = if waiting {
+                            btn(icons::X, "Taste drücken (Esc bricht ab)", Tone::On)
+                        } else {
+                            btn(icons::RADIO, "Taste aufnehmen", Tone::Plain)
+                        };
+                        let resp = ui.add(b);
+                        if resp.clicked() {
+                            // Otherwise the space bar would press it again.
+                            resp.surrender_focus();
+                            record = Some(!waiting)
+                        }
+                    });
+                    if !self.v.everywhere || s.ptt_key >= wyrmchime::keys::WINDOW {
+                        hint(ui, "Wirkt nur, solange das Wyrmchime-Fenster aktiv ist.");
+                        if cfg!(target_os = "linux") {
+                            hint(ui, "Damit die Taste überall wirkt, muss dein Benutzer in der Gruppe „input“ sein.");
+                        } else if cfg!(target_os = "macos") {
+                            hint(ui, "Erlaube Wyrmchime in den Datenschutz-Einstellungen die Eingabeüberwachung und nimm die Taste neu auf.");
+                        }
+                    } else {
+                        hint(ui, "Tastatur oder Maus ab der mittleren Taste. Wirkt auch, wenn ein anderes Fenster aktiv ist, zum Beispiel ein Spiel.");
+                        if cfg!(windows) {
+                            hint(
+                                ui,
+                                "Läuft das Spiel als Administrator, muss Wyrmchime das auch.",
+                            );
+                        }
+                    }
                 } else {
                     let v = format!("{:.0} dB", s.gate_db);
                     slide(
@@ -968,6 +1214,9 @@ impl App {
                 );
             }
         }
+        if let Some(on) = record {
+            self.record_key(on)
+        }
     }
     fn filter_panel(&mut self, ui: &mut Ui) {
         let s: &mut Settings = &mut self.profile.settings;
@@ -1002,6 +1251,7 @@ impl App {
         );
     }
     fn audio_dialog(&mut self, ctx: &Context) {
+        self.recording(ctx);
         let mut save = false;
         let max = (ctx.content_rect().height() - 210.).max(220.);
         let (close, ()) = modal(
@@ -1049,6 +1299,7 @@ impl App {
             } else {
                 self.profile.settings = Profile::load().settings
             }
+            self.record_key(false);
             self.session.act(Action::Test(false));
             self.session
                 .act(Action::Apply(self.profile.settings.clone()));
@@ -1093,6 +1344,63 @@ impl App {
             self.dialog = Dialog::None;
             self.code.clear();
         }
+        if let Some(next) = self.next.take() {
+            self.show(next)
+        }
+    }
+    fn new_room_dialog(&mut self, ctx: &Context) {
+        let (close, done) = modal(ctx, icons::DOOR_OPEN, "Neuer Raum", 380., |ui| {
+            self.room_form(ui)
+        });
+        if close || done {
+            self.dialog = Dialog::None
+        }
+    }
+    fn ban_dialog(&mut self, ctx: &Context, id: u8) {
+        let Some((_, p)) = self.find(id) else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        let (close, done) = modal(ctx, icons::BAN, "Identität sperren", 380., |ui| {
+            ui.label(tf("„{}“ wirklich sperren?", &[&p.name]));
+            hint(ui, "Sperrt diese Geräteidentität dauerhaft.");
+            ui.add_space(8.);
+            let w = ui.available_width();
+            let go = ui
+                .add(btn(icons::BAN, "Sperren", Tone::Off).width(w))
+                .clicked();
+            if go {
+                self.send(7, &format!("sperren {}", p.uid))
+            }
+            go
+        });
+        if close || done {
+            self.dialog = Dialog::None
+        }
+    }
+    fn drop_room_dialog(&mut self, ctx: &Context, id: u8) {
+        let Some(r) = self.v.rooms.get(&id).cloned() else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        let (close, done) = modal(ctx, icons::TRASH_2, "Raum löschen", 380., |ui| {
+            ui.label(tf("„{}“ wirklich löschen?", &[&shown_room(id, &r)]));
+            if !r.people.is_empty() {
+                hint(ui, "Wer gerade drin ist, kommt in die Vorhalle.");
+            }
+            ui.add_space(8.);
+            let w = ui.available_width();
+            let go = ui
+                .add(btn(icons::TRASH_2, "Raum löschen", Tone::Off).width(w))
+                .clicked();
+            if go {
+                self.session.act(Action::Send(vec![18, id]))
+            }
+            go
+        });
+        if close || done {
+            self.dialog = Dialog::None
+        }
     }
     fn users_tab(&mut self, ui: &mut Ui) -> bool {
         hint(
@@ -1126,12 +1434,12 @@ impl App {
         }
         go
     }
-    fn rooms_tab(&mut self, ui: &mut Ui) -> bool {
+    /// True once the room was ordered.
+    fn room_form(&mut self, ui: &mut Ui) -> bool {
         const WHO: [&str; 4] = ["Alle", "Ab Mitglied", "Ab Moderator", "Ab Admin"];
         let mut done = false;
         let w = ui.available_width();
-        hint(ui, "Neuer Raum");
-        field(
+        let resp = field(
             ui,
             "room",
             icons::DOOR_OPEN,
@@ -1140,6 +1448,10 @@ impl App {
             w,
             false,
         );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if self.dialog == Dialog::NewRoom && ui.memory(|m| m.focused().is_none()) {
+            resp.request_focus()
+        }
         hint(ui, "Zutritt");
         choice(ui, "min", t(WHO[self.min_rank]), |ui| {
             for (i, label) in WHO.iter().enumerate() {
@@ -1148,12 +1460,14 @@ impl App {
         });
         ui.add_space(6.);
         let name = self.new_room.trim().to_owned();
+        let valid = valid_name(name.as_bytes()).is_some();
         if ui
             .add_enabled(
-                valid_name(name.as_bytes()).is_some(),
+                valid,
                 btn(icons::PLUS, "Raum erstellen", Tone::Primary).width(w),
             )
             .clicked()
+            || valid && enter
         {
             let mut d = vec![17, self.min_rank as u8];
             d.extend(name.as_bytes());
@@ -1161,32 +1475,31 @@ impl App {
             self.new_room.clear();
             done = true;
         }
-        if self.v.rooms.keys().any(|i| *i >= 4) {
-            ui.add_space(10.);
-            eyebrow(ui, "EIGENE RÄUME");
-        }
-        for (&i, r) in self.v.rooms.iter().filter(|(i, _)| **i >= 4) {
+        done
+    }
+    fn rooms_tab(&mut self, ui: &mut Ui) -> bool {
+        hint(ui, "Neuer Raum");
+        let done = self.room_form(ui);
+        ui.add_space(10.);
+        eyebrow(ui, "SPRACHRÄUME");
+        for (&i, r) in self.v.rooms.range(..LOBBY) {
             ui.horizontal(|ui| {
-                icon_label(ui, icons::DOOR_OPEN, 16., DIM);
+                icon_label(ui, room_icon(i), 16., DIM);
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width() - 50., 40.), Sense::hover());
                 line(
                     ui.painter(),
                     rect.left_center(),
                     rect.width(),
-                    &r.name,
+                    &shown_room(i, r),
                     FontId::proportional(14.5),
                     TEXT,
                 );
                 if ui
-                    .add_enabled(
-                        r.count == 0,
-                        icon_btn(icons::TRASH_2, "Raum löschen", Tone::Off),
-                    )
-                    .on_disabled_hover_text(t("Nur leere Räume lassen sich löschen."))
+                    .add(icon_btn(icons::TRASH_2, "Raum löschen", Tone::Off))
                     .clicked()
                 {
-                    self.session.act(Action::Send(vec![18, i]));
+                    self.next = Some(Dialog::DropRoom(i))
                 }
             });
         }
@@ -1224,7 +1537,7 @@ impl App {
         go
     }
     fn person_dialog(&mut self, ctx: &Context, id: u8) {
-        let Some(p) = self.v.people.get(&id).cloned() else {
+        let Some((room, p)) = self.find(id) else {
             self.dialog = Dialog::None;
             return;
         };
@@ -1253,31 +1566,35 @@ impl App {
                         }
                         return;
                     }
-                    let mut g = self.v.gains.get(&id).copied().unwrap_or(1.);
-                    let v = format!("{:.0} %", g * 100.);
-                    if slide(ui, "Lautstärke bei dir", v, Slider::new(&mut g, 0.0..=2.0)).changed()
-                    {
-                        self.session.act(Action::Gain(id, g))
-                    }
-                    let mut quiet = g == 0.;
-                    if switch(ui, &mut quiet, "Nur für mich stummschalten").changed() {
-                        self.session
-                            .act(Action::Gain(id, if quiet { 0. } else { 1. }))
-                    }
-                    ui.add_space(4.);
-                    if ui
-                        .add(
-                            btn(icons::MESSAGE_CIRCLE, "Private Nachricht", Tone::Primary).width(w),
-                        )
-                        .clicked()
-                    {
-                        self.dm = id;
-                        self.show_rooms = false;
-                        self.focus_chat = true;
-                        next = Dialog::None;
+                    if room == self.v.room {
+                        let mut g = self.v.gains.get(&id).copied().unwrap_or(1.);
+                        let v = format!("{:.0} %", g * 100.);
+                        if slide(ui, "Lautstärke bei dir", v, Slider::new(&mut g, 0.0..=2.0))
+                            .changed()
+                        {
+                            self.session.act(Action::Gain(id, g))
+                        }
+                        let mut quiet = g == 0.;
+                        if switch(ui, &mut quiet, "Nur für mich stummschalten").changed() {
+                            self.session
+                                .act(Action::Gain(id, if quiet { 0. } else { 1. }))
+                        }
+                        ui.add_space(4.);
+                        if ui
+                            .add(
+                                btn(icons::MESSAGE_CIRCLE, "Private Nachricht", Tone::Primary)
+                                    .width(w),
+                            )
+                            .clicked()
+                        {
+                            self.dm = id;
+                            self.show_rooms = false;
+                            self.focus_chat = true;
+                            next = Dialog::None;
+                        }
                     }
                     if rank >= 2 && rank > p.rank() {
-                        self.moderation(ui, &p, rank);
+                        self.moderation(ui, id, room, &p, rank);
                     }
                 });
         });
@@ -1288,7 +1605,7 @@ impl App {
         }
     }
     /// The server checks every one of these again.
-    fn moderation(&mut self, ui: &mut Ui, p: &Person, rank: i32) {
+    fn moderation(&mut self, ui: &mut Ui, id: u8, room: u8, p: &Person, rank: i32) {
         let mut armed = self.armed;
         let order = |op: &str| self.send(7, &format!("{op} {}", p.uid));
         ui.add_space(12.);
@@ -1299,19 +1616,39 @@ impl App {
             (NO_VIDEO, "Video sperren", "videostop", "video", 2),
             (NO_GAME, "Spielrunde sperren", "spielstop", "spiel", 3),
             (NO_COUNCIL, "Ratssaal sperren", "ruhestop", "ruhe", 3),
+            (
+                SCRIBES,
+                "Mitschrift erlauben",
+                "schreiber",
+                "keinschreiber",
+                3,
+            ),
         ] {
+            if bit == NO_GAME && !self.v.rooms.contains_key(&2)
+                || bit == NO_COUNCIL && !self.v.rooms.contains_key(&3)
+                || bit == SCRIBES && p.rank() >= 3
+            {
+                continue;
+            }
             let mut on = p.rights & bit != 0;
             if rank >= min && switch(ui, &mut on, label).changed() {
                 order(if on { lock } else { free })
             }
         }
         hint(ui, "Verschieben nach");
-        let here = (1..=3).position(|r| r == self.v.room);
-        if let Some(i) = segments(ui, &wyrmchime::server::ROOMS, here) {
-            if Some(i) != here {
-                order(["lounge", "spielrunde", "ruhezone"][i])
+        let mut to = room;
+        let name = |id: &u8| self.v.rooms.get(id).map(|r| shown_room(*id, r));
+        choice(ui, "move", &name(&room).unwrap_or_default(), |ui| {
+            for (&i, r) in &self.v.rooms {
+                if may_enter(p, i, r) {
+                    ui.selectable_value(&mut to, i, shown_room(i, r));
+                }
             }
+        });
+        if to != room {
+            self.relocate(id, p.uid, to)
         }
+        let order = |op: &str| self.send(7, &format!("{op} {}", p.uid));
         if rank >= 3 {
             hint(ui, "Rolle");
             let n = rank.min(4) as usize;
@@ -1360,6 +1697,9 @@ impl App {
             Dialog::Audio => self.audio_dialog(&ctx),
             Dialog::Admin => self.admin_dialog(&ctx),
             Dialog::Person(id) => self.person_dialog(&ctx, id),
+            Dialog::NewRoom => self.new_room_dialog(&ctx),
+            Dialog::Ban(id) => self.ban_dialog(&ctx, id),
+            Dialog::DropRoom(id) => self.drop_room_dialog(&ctx, id),
             Dialog::Share => self.share_dialog(&ctx),
             Dialog::Camera => self.camera_dialog(&ctx),
             Dialog::Picture(token, size) => self.picture_dialog(&ctx, token, size),

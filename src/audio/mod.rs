@@ -22,6 +22,10 @@ pub struct Settings {
     pub volume: f32,
     pub gate_db: f32,
     pub ptt: bool,
+    /// Number from `keys`, 0 is F8.
+    pub ptt_key: u16,
+    /// What is printed on that key.
+    pub ptt_name: String,
     pub aec: bool,
     pub denoise: bool,
     pub delay_ms: i32,
@@ -37,6 +41,8 @@ impl Default for Settings {
             volume: 0.8,
             gate_db: -48.,
             ptt: false,
+            ptt_key: 0,
+            ptt_name: "F8".into(),
             aec: true,
             denoise: true,
             delay_ms: 40,

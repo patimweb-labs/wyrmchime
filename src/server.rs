@@ -1,4 +1,4 @@
-use crate::net::{files, identity, Network, BAD_NAME, BANNED, KICKED, NO_ACCESS, TOO_MANY};
+use crate::net::{files, identity, Network, BAD_NAME, BANNED, KICKED, NO_ACCESS, REPLACED};
 use crate::web::{self, Found, Task, Web};
 use anyhow::{bail, Result};
 use bytes::Bytes;
@@ -7,15 +7,20 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const ROOMS: [&str; 3] = ["Taverne", "Spielrunde", "Ratssaal"];
+/// Where everybody arrives: text only, nobody hears or sees anybody.
+pub const LOBBY: u8 = 33;
+pub const NO_SCRIBE: &str =
+    "Die Mitschrift dürfen nur Admins starten und beenden, oder wem sie es erlauben.";
+const TEXT_ONLY: &str = "In der Vorhalle gibt es nur Chat.";
 pub const ROLES: [&str; 5] = ["Gast", "Mitglied", "Moderator", "Admin", "Inhaber"];
-/// Simultaneous connections with the same device identity.
-const PER_IDENTITY: usize = 3;
 pub const MUTE: i32 = 8;
 pub const SILENT: i32 = 16;
 pub const NO_GAME: i32 = 64;
 pub const NO_COUNCIL: i32 = 128;
 /// Neither camera nor screen.
 pub const NO_VIDEO: i32 = 256;
+/// May start and end the transcript without being an admin.
+pub const SCRIBES: i32 = 512;
 const BAN: i32 = 32;
 // Bits of `Person::state`. The lower three come from the person, the rest from here.
 pub const CAMERA: u8 = 8;
@@ -29,7 +34,7 @@ pub const CAM: u8 = 1;
 const CAMERAS: usize = 16;
 /// Longest chat message in bytes. Long links have to fit.
 pub const TEXT: usize = 2000;
-pub const ACTIONS: [(&str, &str); 21] = [
+pub const ACTIONS: [(&str, &str); 23] = [
     ("info", "Rechte anzeigen"),
     ("mitglied", "Mitglied"),
     ("moderator", "Moderator"),
@@ -41,6 +46,8 @@ pub const ACTIONS: [(&str, &str); 21] = [
     ("chat", "Chat freigeben"),
     ("videostop", "Video sperren"),
     ("video", "Video freigeben"),
+    ("schreiber", "Mitschrift erlauben"),
+    ("keinschreiber", "Mitschrift verbieten"),
     ("spielstop", "Spielrunde sperren"),
     ("spiel", "Spielrunde freigeben"),
     ("ruhestop", "Ratssaal sperren"),
@@ -70,6 +77,9 @@ impl Person {
     pub fn rank(&self) -> i32 {
         self.rights & 7
     }
+    pub fn scribes(&self) -> bool {
+        self.rank() >= 3 || self.rights & SCRIBES != 0
+    }
     fn summary(&self) -> String {
         let mut s = format!("#{} · {}", self.uid, self.role());
         for (bit, what) in [
@@ -79,6 +89,7 @@ impl Person {
             (BAN, "gesperrt"),
             (NO_GAME, "ohne Spielrunde"),
             (NO_COUNCIL, "ohne Ratssaal"),
+            (SCRIBES, "darf mitschreiben"),
         ] {
             if self.rights & bit != 0 {
                 s += " · ";
@@ -105,12 +116,21 @@ struct Peer {
     last_page: Option<Instant>,
     last_search: Option<Instant>,
     last_effect: Option<Instant>,
+    last_move: Option<Instant>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Room {
     pub name: String,
     pub rank: i32,
-    pub count: usize,
+    pub people: Vec<Guest>,
+}
+/// Someone as seen from another room.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Guest {
+    pub id: u8,
+    pub uid: i64,
+    pub rights: i32,
+    pub name: String,
 }
 /// A message that can still get reactions and a preview.
 struct Said {
@@ -178,10 +198,18 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
                 Room {
                     name: name.to_string(),
                     rank: floor[i + 1],
-                    count: 0,
+                    people: vec![],
                 },
             )
         })
+        .chain([(
+            LOBBY,
+            Room {
+                name: "Vorhalle".into(),
+                rank: 0,
+                people: vec![],
+            },
+        )])
         .collect();
     let mut loaded = false;
     let net = Network::start(addr.into(), file.into(), true);
@@ -235,12 +263,16 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
         }
         if !loaded {
             for (id, name, rank) in identity::rooms()? {
+                if rank < 0 {
+                    hub.rooms.remove(&id);
+                    continue;
+                }
                 hub.rooms.insert(
                     id,
                     Room {
                         name,
                         rank,
-                        count: 0,
+                        people: vec![],
                     },
                 );
             }
@@ -261,6 +293,9 @@ fn decide(rank: i32, old: i32, op: &str) -> Option<Decision> {
     if rank < 2 || old < 0 || rank <= lower {
         return None;
     }
+    if let Some(room) = op.strip_prefix("raum") {
+        return room.parse().ok().map(Decision::Move);
+    }
     let set = |bit: i32, on: bool| Some(Decision::Update(if on { old | bit } else { old & !bit }));
     match op {
         "kick" => Some(Decision::Kick),
@@ -274,6 +309,7 @@ fn decide(rank: i32, old: i32, op: &str) -> Option<Decision> {
         "videostop" | "video" => set(NO_VIDEO, op == "videostop"),
         _ if rank < 3 => None,
         "sperren" | "entsperren" => set(BAN, op == "sperren"),
+        "schreiber" | "keinschreiber" => set(SCRIBES, op == "schreiber"),
         "spielstop" | "spiel" => set(NO_GAME, op == "spielstop"),
         "ruhestop" | "ruhe" => set(NO_COUNCIL, op == "ruhestop"),
         _ => {
@@ -336,7 +372,18 @@ impl Hub {
     }
     fn directory(&mut self) {
         for (&r, info) in &mut self.rooms {
-            info.count = self.peers.iter().filter(|p| p.room == r).count()
+            info.people = self
+                .peers
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.room == r)
+                .map(|(id, p)| Guest {
+                    id: id as u8,
+                    uid: p.person.uid,
+                    rights: p.person.rights,
+                    name: p.person.name.clone(),
+                })
+                .collect()
         }
         let mut m = vec![13];
         m.extend(serde_json::to_vec(&self.rooms).unwrap());
@@ -375,6 +422,9 @@ impl Hub {
     }
     /// 0 off, 1 running, 2 loading, 3 not offered by this server.
     fn transcript_state(&self, room: u8) -> u8 {
+        if room == LOBBY {
+            return 3;
+        }
         #[cfg(feature = "transcript")]
         if let Some(s) = &self.scribe {
             return match s.state() {
@@ -671,9 +721,12 @@ impl Hub {
                     self.disconnect(id, BANNED);
                     return;
                 }
-                if self.peers.iter().filter(|p| p.person.uid == uid).count() >= PER_IDENTITY {
-                    self.disconnect(id, TOO_MANY);
-                    return;
+                // Nobody sits in the room twice: the newest window wins. This also
+                // clears what is left of a client that crashed.
+                for j in 0..self.peers.len() {
+                    if j != id && self.peers[j].person.uid == uid {
+                        self.disconnect(j, REPLACED)
+                    }
                 }
                 self.peers[id].person = Person {
                     uid,
@@ -688,7 +741,7 @@ impl Hub {
         let room = p.room;
         let acl = p.person.rights;
         if kind == 2 {
-            if room == 0
+            if matches!(room, 0 | LOBBY)
                 || acl & MUTE != 0
                 || !(4..=404).contains(&d.len())
                 || d[0] != room
@@ -731,7 +784,12 @@ impl Hub {
                     self.send(id, vec![9, room]);
                     return;
                 }
-                self.peers[id].person.name = name.into();
+                let name = name.to_owned();
+                if room != 0 && soon(&mut self.peers[id].last_move, 150) {
+                    self.notice(id, "Bitte kurz warten.");
+                    return;
+                }
+                self.peers[id].person.name = name;
                 self.join(id, d[0], false)
             }
             _ if room == 0 => (),
@@ -760,6 +818,11 @@ impl Hub {
             11 => {
                 let start = d == [1];
                 if start == p.sharing {
+                    return;
+                }
+                if start && room == LOBBY {
+                    self.notice(id, TEXT_ONLY);
+                    self.screen_state(room);
                     return;
                 }
                 if start && acl & NO_VIDEO != 0 {
@@ -939,7 +1002,9 @@ impl Hub {
                 }
                 if on {
                     let running = |t: &&Peer| t.room == room && t.person.state & CAMERA != 0;
-                    let refused = if acl & NO_VIDEO != 0 {
+                    let refused = if room == LOBBY {
+                        Some(TEXT_ONLY)
+                    } else if acl & NO_VIDEO != 0 {
                         Some("Video gesperrt.")
                     } else if self.peers.iter().filter(running).count() >= CAMERAS {
                         Some("In diesem Raum laufen schon zu viele Kameras.")
@@ -977,7 +1042,14 @@ impl Hub {
                     self.notice(id, "Dieser Raumname ist nicht erlaubt (höchstens 40 Byte).");
                     return;
                 };
-                let Some(idx) = (4..=32).find(|i| !self.rooms.contains_key(i)) else {
+                // A built-in room somebody deleted comes back under its number.
+                let built_in = ROOMS.iter().position(|r| r.eq_ignore_ascii_case(name));
+                let idx = built_in
+                    .map(|i| i as u8 + 1)
+                    .into_iter()
+                    .chain(4..LOBBY)
+                    .find(|i| !self.rooms.contains_key(i));
+                let Some(idx) = idx else {
                     self.notice(id, "Raumlimit erreicht.");
                     return;
                 };
@@ -996,29 +1068,35 @@ impl Hub {
                     Room {
                         name: name.into(),
                         rank: d[0] as i32,
-                        count: 0,
+                        people: vec![],
                     },
                 );
                 self.directory()
             }
             18 if d.len() == 1 && acl & 7 >= 3 => {
-                if d[0] < 4
-                    || self.peers.iter().any(|t| t.room == d[0])
+                if d[0] == LOBBY
+                    || !self.rooms.contains_key(&d[0])
                     || identity::room_delete(d[0]).is_err()
                 {
-                    self.notice(id, "Nur leere eigene Räume können gelöscht werden.");
+                    self.notice(id, "Raum konnte nicht gelöscht werden.");
                     return;
+                }
+                for j in 1..65 {
+                    if self.peers[j].room == d[0] {
+                        self.join(j, LOBBY, true);
+                        self.notice(j, "Der Raum wurde gelöscht.")
+                    }
                 }
                 self.rooms.remove(&d[0]);
                 self.directory()
             }
             22 => {
                 let on = d == [1];
-                if acl & 7 < 1 {
-                    self.notice(
-                        id,
-                        "Die Mitschrift können nur Mitglieder starten und beenden.",
-                    );
+                if !p.person.scribes() {
+                    self.notice(id, NO_SCRIBE);
+                } else if on && self.writing.iter().any(|r| *r != room) {
+                    // One at a time: the model works for a single conversation.
+                    self.notice(id, "In einem anderen Raum läuft schon eine Mitschrift.");
                 } else if on && self.transcript_state(room) == 0 {
                     self.writing.insert(room);
                     self.peers[id].person.state |= AGREES;
@@ -1118,6 +1196,9 @@ impl Hub {
                     },
                 )
             }
+            Some(Decision::Move(_)) => {
+                self.notice(id, "Die Person hat zu diesem Raum keinen Zugang.")
+            }
             Some(Decision::Kick) => {
                 for j in 1..65 {
                     if self.peers[j].person.uid == uid {
@@ -1165,7 +1246,26 @@ impl Hub {
                 }
             }
         }
+        self.directory()
     }
+}
+#[test]
+fn transcript_needs_an_admin_or_a_grant() {
+    let may = |rights| {
+        Person {
+            rights,
+            ..Default::default()
+        }
+        .scribes()
+    };
+    assert!(!may(0) && !may(1) && !may(2) && may(3) && may(4));
+    assert!(may(1 | SCRIBES) && !may(1 | NO_VIDEO));
+    // Moderators cannot hand it out.
+    assert!(decide(2, 0, "schreiber").is_none());
+    assert!(matches!(
+        decide(3, 1, "schreiber"),
+        Some(Decision::Update(r)) if r == 1 | SCRIBES
+    ));
 }
 #[test]
 fn names_cannot_hide_or_reorder_text() {

@@ -93,7 +93,7 @@ pub fn acl(uid: i64) -> i32 {
         .unwrap_or(-1)
 }
 pub fn change(uid: i64, old: i32, new: i32) -> i32 {
-    if old == 4 || new % 8 > 3 || !(0..512).contains(&new) {
+    if old == 4 || new % 8 > 3 || !(0..1024).contains(&new) {
         return 0;
     }
     store()
@@ -135,12 +135,16 @@ pub fn rooms() -> Result<Vec<(u8, String, i32)>> {
 }
 pub fn room_save(id: u8, label: &str, rank: i32) -> Result<()> {
     store().db.execute(
-        "INSERT INTO rooms VALUES(?1,?2,?3)",
+        "INSERT OR REPLACE INTO rooms VALUES(?1,?2,?3)",
         rusqlite::params![id, label, rank],
     )?;
     Ok(())
 }
+/// The built-in rooms come back at every start, unless a note says otherwise.
 pub fn room_delete(id: u8) -> Result<()> {
+    if id <= 3 {
+        return room_save(id, &format!("#{id}"), -1);
+    }
     store().db.execute("DELETE FROM rooms WHERE id=?1", [id])?;
     Ok(())
 }

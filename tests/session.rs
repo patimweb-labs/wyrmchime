@@ -212,7 +212,7 @@ fn live_server() {
         b.command("chatstop 3", "Chat gesperrt");
         c.send(4, b"nein");
         c.get(8, "Chat gesperrt.");
-        b.command("ruhezone 3", "Keine Berechtigung");
+        b.command("ruhezone 3", "keinen Zugang");
         a.command("mitglied 3", "Mitglied");
         b.command("ruhezone 3", "verschoben");
         c.get(10, "");
@@ -272,20 +272,107 @@ fn only_the_sharer_can_end_a_share() {
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]
-fn misleading_names_and_excess_sessions_are_refused() {
+fn misleading_names_are_refused_and_nobody_joins_twice() {
     let (s, path) = temporary("names");
     let mut a = s.connect("a");
     a.get(3, "Mira");
     a.send(3, "\u{1}Mi\u{202e}ra".as_bytes());
     a.get(8, "nicht erlaubt");
-    let mut more: Vec<_> = (0..2).map(|_| s.connect("a")).collect();
-    for p in &mut more {
-        p.get(3, "Mira");
-    }
-    s.refused("a", "mehrfach verbunden");
     let mut other = s.connect("b");
-    other.get(3, "Mira");
-    drop((a, more, other, s));
+    let own = other.get(3, "Mira")[0];
+    let old = other.get(3, "Mira")[0];
+    assert_ne!(own, old);
+    // The same device again: the older window leaves, the new one stays.
+    let mut again = s.connect("a");
+    again.get(3, "Mira");
+    a.get(0, "anderen Fenster");
+    assert_eq!(other.get(5, "")[0], old);
+    let new = other.get(3, "Mira")[0];
+    assert_ne!(new, own);
+    again.send(4, b"noch da");
+    other.get(4, "noch da");
+    drop((a, again, other, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+#[test]
+fn lobby_is_for_text_only() {
+    let (s, path) = temporary("lobby");
+    let mut a = s.connect("a");
+    let own = a.get(3, "Mira")[0];
+    let mut b = s.connect("b");
+    b.get(3, "Mira");
+    a.send(3, b"\x21Mira");
+    while a.get(3, "Mira")[..2] != [own, 33] {}
+    assert_eq!(b.get(5, "")[0], own);
+    b.send(3, b"\x21Mira");
+    while a.get(3, "Mira")[0] == own {}
+    // Both are in the lobby and can write to each other.
+    b.send(4, b"hallo");
+    a.get(4, "hallo");
+    // Neither voice nor pictures nor a transcript.
+    b.send(2, &[33, 0, 1, 9, 9, 9, 9]);
+    a.absent(2);
+    b.send(20, &[1]);
+    b.get(8, "nur Chat");
+    b.send(11, &[1]);
+    b.get(8, "nur Chat");
+    assert_eq!(b.get(11, ""), [0, 0]);
+    // Back in a call, voice arrives again.
+    a.send(3, b"\x01Mira");
+    b.send(3, b"\x01Mira");
+    while b.get(3, "Mira")[1] != 1 {}
+    while a.get(3, "Mira")[1] != 1 {}
+    thread::sleep(Duration::from_millis(100));
+    b.send(2, &[1, 0, 1, 9, 9, 9, 9]);
+    a.get(2, "");
+    drop((a, b, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+#[test]
+fn admins_manage_rooms_and_move_people() {
+    let (s, path) = temporary("rooms");
+    let mut a = s.connect("a");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    let mut b = s.connect("b");
+    let slot = b.get(3, "Mira")[0];
+    // Guests can neither create nor delete nor move anyone.
+    b.send(17, b"\x00Keller");
+    b.send(18, &[2]);
+    b.command("raum2 1", "Keine Berechtigung");
+    a.send(17, b"\x00Dungeon");
+    let list = a.get(13, "Dungeon");
+    assert!(!String::from_utf8_lossy(&list).contains("Keller"));
+    // Into the new room, and everyone sees where people are.
+    a.send(7, b"raum4 2");
+    b.get(10, "");
+    let rooms = |d: &[u8]| serde_json::from_slice::<serde_json::Value>(d).unwrap();
+    while rooms(&a.get(13, ""))["4"]["people"][0]["id"] != slot {}
+    a.get(8, "verschoben");
+    a.command("raum99 2", "keinen Zugang");
+    // Deleting a room moves its people to the lobby.
+    a.send(18, &[4]);
+    b.get(8, "gelöscht");
+    let list = loop {
+        let r = rooms(&a.get(13, ""));
+        if r["4"].is_null() {
+            break r;
+        }
+    };
+    assert_eq!(list["33"]["people"][0]["id"], slot);
+    a.send(18, &[33]);
+    a.get(8, "nicht gelöscht");
+    // Built-in rooms stay deleted after a restart and can come back.
+    a.send(18, &[2]);
+    while !rooms(&a.get(13, ""))["2"].is_null() {}
+    drop((a, b, s));
+    let s = Server::start(path.clone());
+    let mut a = s.connect("a");
+    assert!(rooms(&a.get(13, ""))["2"].is_null());
+    a.send(17, b"\x01Spielrunde");
+    a.get(13, "Spielrunde");
+    drop((a, s));
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]
@@ -531,6 +618,17 @@ fn transcript_names_only_who_agreed() {
         assert!(start.elapsed() < Duration::from_secs(60));
         thread::sleep(Duration::from_millis(500));
     }
+    // Guests cannot start one, and there is only one at a time.
+    b.send(22, &[1]);
+    b.get(8, "nur Admins");
+    a.command("schreiber 2", "darf mitschreiben");
+    b.send(3, b"\x02Mira");
+    while b.get(3, "Mira")[1] != 2 {}
+    b.send(22, &[1]);
+    b.get(8, "anderen Raum");
+    thread::sleep(Duration::from_millis(200));
+    b.send(3, b"\x01Mira");
+    while b.get(3, "Mira")[1] != 1 {}
     let mut e = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
     let mut packets = vec![];
     for f in pcm.as_chunks::<960>().0 {

@@ -15,9 +15,6 @@ pub const RED: Color32 = Color32::from_rgb(255, 150, 134);
 const MINT_BG: Color32 = Color32::from_rgb(25, 62, 60);
 const RED_BG: Color32 = Color32::from_rgb(72, 38, 40);
 
-pub fn serif(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("Caladea".into()))
-}
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Bold".into()))
 }
@@ -29,10 +26,9 @@ pub fn style(ctx: &Context) {
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     for (name, bytes) in [
         (
-            "Caladea",
-            include_bytes!("../../assets/Caladea-Bold.ttf") as &[u8],
+            "Inter",
+            include_bytes!("../../assets/Inter-Regular.ttf") as &[u8],
         ),
-        ("Inter", include_bytes!("../../assets/Inter-Regular.ttf")),
         ("Bold", include_bytes!("../../assets/Inter-SemiBold.ttf")),
         ("Lucide", include_bytes!("../../assets/lucide.ttf")),
         ("Emoji", include_bytes!("../../assets/NotoColorEmoji.ttf")),
@@ -41,10 +37,6 @@ pub fn style(ctx: &Context) {
             .font_data
             .insert(name.into(), Arc::new(FontData::from_static(bytes)));
         let mut chain = vec![name.to_owned()];
-        if name == "Caladea" {
-            // For letters the serif face does not have.
-            chain.push("Bold".into());
-        }
         if name != "Lucide" && name != "Emoji" {
             // Before the single-colour ones that come with egui.
             chain.push("Emoji".into());
@@ -122,7 +114,7 @@ pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: 
     used
 }
 pub fn title(s: &str, size: f32) -> RichText {
-    RichText::new(t(s)).font(serif(size)).color(TEXT)
+    RichText::new(t(s)).font(bold(size)).color(TEXT)
 }
 pub fn hint(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(t(s)).color(DIM).size(13.));
@@ -437,6 +429,57 @@ pub fn avatar(p: &Painter, at: Pos2, r: f32, name: &str, uid: i64, speaking: boo
         .to_string();
     p.text(at, Align2::CENTER_CENTER, initial, bold(r * 0.95), TEXT);
 }
+/// A key as it looks on the keyboard.
+pub fn key_cap(ui: &mut Ui, name: &str, waiting: bool) {
+    let color = if waiting { MINT } else { TEXT };
+    let g = ui.painter().layout_no_wrap(name.into(), bold(14.), color);
+    let (r, _) = ui.allocate_exact_size(vec2((g.size().x + 26.).max(44.), 40.), Sense::hover());
+    let p = ui.painter();
+    let edge = Stroke::new(1., if waiting { MINT } else { EDGE });
+    p.rect_filled(r.shrink2(vec2(0., 2.)).translate(vec2(0., 2.)), 8, EDGE);
+    p.rect(r.shrink2(vec2(0., 3.)), 8, BG, edge, StrokeKind::Inside);
+    p.galley(r.center() - g.size() / 2., g, color);
+}
+/// Row in a context menu.
+pub fn entry(ui: &mut Ui, icon: &str, label: &str, color: Color32) -> bool {
+    let label = t(label);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 7, EDGE);
+    }
+    let left = rect.left_center();
+    symbol(p, left + vec2(17., 0.), icon, 15.5, color);
+    let font = FontId::proportional(14.);
+    line(
+        p,
+        left + vec2(34., 0.),
+        rect.width() - 42.,
+        label,
+        font,
+        color,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+/// Small round button inside a row.
+pub fn small_btn(ui: &mut Ui, rect: Rect, icon: &str, label: &str, color: Color32) -> bool {
+    let label = t(label);
+    let resp = ui.interact(
+        rect,
+        ui.scope_id().with((label, rect.top() as i32)),
+        Sense::click(),
+    );
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 7, EDGE);
+    }
+    symbol(p, rect.center(), icon, 16., color);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
+}
 /// Dialog over a dimmed window. Closes with X, Escape or a click outside.
 pub fn modal<R>(
     ctx: &Context,
@@ -468,7 +511,7 @@ pub fn modal<R>(
                 symbol(ui.painter(), r.center(), icon, 21., GOLD);
                 ui.add_sized([ui.available_width() - 50., 40.], |ui: &mut Ui| {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(title(heading, 23.)).truncate())
+                        ui.add(Label::new(title(heading, 20.)).truncate())
                     })
                     .inner
                 });

@@ -32,7 +32,7 @@ const SERVER_FULL: u8 = 3;
 const REFUSED: u8 = 4;
 pub const KICKED: u8 = 5;
 pub const BANNED: u8 = 6;
-pub const TOO_MANY: u8 = 7;
+pub const REPLACED: u8 = 7;
 pub const NO_ACCESS: u8 = 8;
 pub const BAD_NAME: u8 = 9;
 
@@ -43,7 +43,7 @@ fn explain(code: u64) -> Option<&'static str> {
         REFUSED => "Der Server hat die Einladung abgelehnt.",
         KICKED => "Ein Moderator hat deine Verbindung getrennt.",
         BANNED => "Deine Identität ist auf diesem Server gesperrt.",
-        TOO_MANY => "Diese Identität ist bereits mehrfach verbunden.",
+        REPLACED => "Du bist jetzt in einem anderen Fenster verbunden.",
         NO_ACCESS => "Dein Zugang zu diesem Raum wurde entzogen.",
         BAD_NAME => "Dieser Anzeigename ist nicht erlaubt.",
         _ => return None,
@@ -188,7 +188,7 @@ impl Network {
         self.events.try_recv().ok()
     }
     pub fn send(&self, id: u8, data: Vec<u8>) {
-        if data.is_empty() || data.len() > LIMIT {
+        if data.is_empty() || data.len() > FROM_SERVER {
             return;
         }
         if let Some(Some(link)) = self.links.lock().unwrap().get(id as usize) {
@@ -219,6 +219,8 @@ impl Network {
     }
 }
 const LIMIT: usize = 8192;
+/// The list of rooms with everyone in them may be longer.
+const FROM_SERVER: usize = 4 * LIMIT;
 // A join announces up to 64 people at once, so the queue must hold more.
 const CONTROL_QUEUE: usize = 256;
 // Handshakes in progress. Members already connected are not affected by them.
@@ -232,7 +234,7 @@ const FRAMES: u32 = 48;
 const MEDIA_RATE: f32 = 1_500_000.;
 const MEDIA_BURST: f32 = 2_000_000.;
 /// Changes with every incompatible message format.
-const PROTOCOL: &[u8] = b"wyrmchime/2";
+const PROTOCOL: &[u8] = b"wyrmchime/3";
 // No classical-only fallback. QUIC Initial protection is separate from application keys.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     let mut p = aws_lc_rs::default_provider();
@@ -511,12 +513,13 @@ async fn session(
     // Control waits (QUIC flow control slows the sender), media is dropped.
     let control = async {
         let mut budget = Budget::new(40., 20.);
+        let limit = if host { LIMIT } else { FROM_SERVER };
         loop {
             while host && !budget.take(1.) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let n = input.read_u16().await? as usize;
-            ensure!((1..=LIMIT).contains(&n));
+            ensure!((1..=limit).contains(&n));
             let mut msg = vec![id; n + 1];
             input.read_exact(&mut msg[1..]).await?;
             ensure!(msg[1] >= 3 && msg[1] != 12 && msg[1] != 255);

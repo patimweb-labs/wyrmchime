@@ -16,7 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use widgets::*;
-use wyrmchime::server::{valid_name, Person, MUTE};
+use wyrmchime::keys;
+use wyrmchime::server::{valid_name, Person, LOBBY, MUTE};
 
 const LOGO: &[u8] = include_bytes!("../../assets/icon.png");
 const FULL: (Vec2, Vec2) = (vec2(360., 600.), vec2(1140., 740.));
@@ -81,6 +82,9 @@ enum Dialog {
     Audio,
     Admin,
     Person(u8),
+    NewRoom,
+    DropRoom(u8),
+    Ban(u8),
     Share,
     Camera,
     /// One picture from the chat, large.
@@ -106,6 +110,11 @@ struct App {
     tab: usize,
     compact: bool,
     held: bool,
+    /// Number of the running key recording, 0 for none, and the last one used.
+    recording: u32,
+    recordings: u32,
+    /// Key the window saw meanwhile. It knows the layout.
+    heard: Option<Key>,
     /// Second click needed before someone is banned.
     armed: bool,
     op: usize,
@@ -161,6 +170,9 @@ impl App {
             tab: 0,
             compact: false,
             held: false,
+            recording: 0,
+            recordings: 0,
+            heard: None,
             armed: false,
             op: 0,
             target: String::new(),
@@ -263,7 +275,7 @@ impl App {
             corner + vec2(120., -90.),
             Align2::LEFT_CENTER,
             "Wyrmchime",
-            serif(36.),
+            bold(31.),
             TEXT,
         );
         p.text(
@@ -287,7 +299,7 @@ impl App {
         let area = Rect::from_min_size(origin, vec2(row, full.height()));
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.set_width(row);
-            ui.label(title("Der Runde beitreten", if narrow { 27. } else { 31. }));
+            ui.label(title("Der Runde beitreten", if narrow { 23. } else { 27. }));
             let problem = if self.v.connecting {
                 String::new()
             } else if self.toast.is_empty() {
@@ -299,7 +311,10 @@ impl App {
             if narrow && !problem.is_empty() {
                 callout(ui, icons::CIRCLE_ALERT, RED, &problem);
             } else {
-                hint(ui, "Du kommst mit ausgeschaltetem Mikrofon in den Raum.");
+                hint(
+                    ui,
+                    "Danach entscheidest du selbst, wann du in einen Sprachraum gehst.",
+                );
             }
             ui.add_space(12.);
             let mut enter = false;
@@ -404,24 +419,119 @@ impl App {
         let active = !self.v.muted && !self.v.deaf && !self.v.away;
         let mut held = false;
         if self.profile.settings.ptt && active {
-            let tone = if self.held { Tone::On } else { Tone::Plain };
+            let s = &self.profile.settings;
+            let tone = if self.held || self.v.talking {
+                Tone::On
+            } else {
+                Tone::Plain
+            };
+            let label = if wide {
+                tf("Halten: {}", &[&s.ptt_name])
+            } else {
+                s.ptt_name.clone()
+            };
+            let key = match s.ptt_key {
+                0 => Some(Key::F8),
+                n => n
+                    .checked_sub(keys::WINDOW)
+                    .and_then(|i| Key::ALL.get(i as usize).copied()),
+            };
             let r = ui
-                .add(btn(
-                    icons::RADIO,
-                    if wide { "Halten: F8" } else { "F8" },
-                    tone,
-                ))
+                .add(btn(icons::RADIO, &label, tone))
                 .on_hover_text(t("Zum Sprechen gedrückt halten"));
-            held =
-                ui.input(|i| i.focused && (i.key_down(Key::F8) || r.is_pointer_button_down_on()));
+            held = r.is_pointer_button_down_on()
+                || ui.input(|i| i.focused && key.is_some_and(|k| i.key_down(k)));
         }
         if held != self.held {
             self.held = held;
             self.session.act(Action::Hold(held));
         }
     }
+    fn record_key(&mut self, on: bool) {
+        self.recordings += on as u32;
+        self.recording = if on { self.recordings } else { 0 };
+        self.heard = None;
+        self.session.act(Action::Record(self.recording));
+    }
+    /// Takes the next key for push-to-talk. No key reaches the dialog meanwhile.
+    fn recording(&mut self, ctx: &Context) {
+        if self.recording == 0 {
+            // The recorded key may still be down and would now press buttons.
+            if self.heard.is_some_and(|k| !ctx.input(|i| i.key_down(k))) {
+                self.heard = None
+            }
+            if self.heard.is_none() {
+                return;
+            }
+        }
+        let seen = ctx.input_mut(|i| {
+            let key = i.events.iter().find_map(|e| match e {
+                Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            });
+            i.events
+                .retain(|e| !matches!(e, Event::Key { .. } | Event::Text(_)));
+            key
+        });
+        if self.recording == 0 {
+            return;
+        }
+        self.heard = seen.or(self.heard);
+        let code = if self.v.recorded.0 == self.recording {
+            self.v.recorded.1
+        } else if self.v.everywhere {
+            return;
+        } else {
+            let Some(k) = self.heard else { return };
+            let place = Key::ALL.iter().position(|x| *x == k);
+            place
+                .filter(|_| k != Key::Escape)
+                .map(|i| keys::WINDOW + i as u16)
+        };
+        if let Some(code) = code {
+            let s = &mut self.profile.settings;
+            s.ptt_key = code;
+            s.ptt_name = match (keys::name(code), self.heard) {
+                (Some(name), _) => name.into(),
+                (None, Some(k)) => k.name().into(),
+                _ => format!("#{code}"),
+            };
+        }
+        self.recording = 0;
+        self.session.act(Action::Record(0));
+    }
+    /// Someone on this server and the room they are in.
+    fn find(&self, id: u8) -> Option<(u8, Person)> {
+        if let Some(p) = self.v.people.get(&id) {
+            return Some((self.v.room, p.clone()));
+        }
+        self.v.rooms.iter().find_map(|(&r, room)| {
+            let g = room.people.iter().find(|g| g.id == id)?;
+            Some((r, panels::seen(g)))
+        })
+    }
+    fn in_call(&self) -> bool {
+        self.v.room != LOBBY
+    }
+    /// First out of the call, then off the server.
+    fn leave_button(&mut self, ui: &mut Ui, named: bool) {
+        let button = if named { btn } else { icon_btn };
+        let (icon, label, tone, action) = if self.in_call() {
+            (icons::LOG_OUT, "Verlassen", Tone::Off, Action::HangUp)
+        } else {
+            (icons::X, "Trennen", Tone::Plain, Action::Leave)
+        };
+        if ui.add(button(icon, label, tone)).clicked() {
+            self.session.act(action)
+        }
+    }
     /// Microphone, sound and push-to-talk. Shared by both window sizes.
     fn voice_buttons(&mut self, ui: &mut Ui, wide: bool, named: bool) {
+        if !self.in_call() {
+            return;
+        }
         let locked = self.me().rights & MUTE != 0;
         let (icon, label, tone) = if locked {
             (icons::MIC_OFF, "Gesperrt", Tone::Off)
@@ -476,7 +586,7 @@ impl App {
                         r.left_top() + vec2(0., 12.),
                         r.width(),
                         &self.room_name(),
-                        serif(20.),
+                        bold(18.),
                         TEXT,
                     );
                     line(
@@ -502,7 +612,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
                         for (&id, p) in &self.v.people {
-                            self.person_row(ui, id, p, true);
+                            self.person_row(ui, id, p, None);
                         }
                     });
                 meter(ui, self.v.level, 4.);
@@ -552,7 +662,7 @@ fn people(n: usize) -> String {
 }
 /// The built-in rooms have names in every language, own rooms keep theirs.
 fn shown_room(id: u8, r: &wyrmchime::server::Room) -> String {
-    if id <= 3 {
+    if id <= 3 || id == LOBBY {
         t(&r.name).to_owned()
     } else {
         r.name.clone()

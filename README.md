@@ -12,7 +12,7 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Video:** Webcams und Bildschirmfreigabe als H.264. Wer nicht zuschaut, bekommt auch keine Daten. Auf Wunsch sitzt die eigene Kamera wie im Stream in einer Ecke der Freigabe.
 - **Hintergründe:** unscharf, eigene Bilder oder freigestellt. Gerechnet wird auf dem eigenen Rechner.
 - **Chat:** Raum- und Direktnachrichten, Dateien, Bilder, GIFs, Videos (MP4 mit H.264), Vorschau für Links, Emojis, Reaktionen und Effekte.
-- **Mitschrift mit Namen:** Das Sprachmodell läuft auf dem Server. Jede Stimme kommt einzeln an, deshalb steht der richtige Name an jeder Zeile. Mitgeschrieben wird nur, wer zustimmt.
+- **Mitschrift mit Namen:** Das Sprachmodell läuft auf dem Server. Jede Stimme kommt einzeln an, deshalb steht der richtige Name an jeder Zeile. Mitgeschrieben wird nur, wer zustimmt. Starten dürfen sie Admins und Personen mit dem Recht „Mitschrift erlauben“, und es läuft immer nur eine auf dem Server.
 - **Sprachen:** Deutsch, Englisch, Französisch, Spanisch, Italienisch, Portugiesisch, Niederländisch, Polnisch, Tschechisch, Rumänisch, Schwedisch und Ukrainisch.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
@@ -20,7 +20,7 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 
 Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. Beim ersten Bau lädt `sherpa-onnx-sys` seine fertige Laufzeit von GitHub. NASM ist freiwillig und macht die Videokodierung schneller.
 
-- **Linux:** SDL2 und Opus als Bibliothek. Debian/Ubuntu: `libsdl2-dev libopus-dev`. Für die Bildschirmfreigabe zusätzlich GStreamer (`gst-launch-1.0`) mit den Base- und Good-Plugins, unter Wayland auch mit dem PipeWire-Plugin.
+- **Linux:** `packaging/linux.sh` legt nach dem Release-Build Programm, Startmenü-Eintrag und Symbol für den eigenen Benutzer an. Gebaut wird mit SDL2 und Opus als Bibliothek. Debian/Ubuntu: `libsdl2-dev libopus-dev`. Für die Bildschirmfreigabe zusätzlich GStreamer (`gst-launch-1.0`) mit den Base- und Good-Plugins, unter Wayland auch mit dem PipeWire-Plugin.
 - **macOS:** `brew install opus pkg-config`. `bash packaging/macos.sh` erzeugt nach dem Release-Build ein lokal signiertes App-Paket.
 - **Windows:** MSVC Build Tools mit Windows SDK.
 
@@ -67,7 +67,11 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 
 ## Client
 
-`wyrmchime` ohne Argumente öffnet das Fenster. Name, Server und Einladung angeben, dann **Verbinden**. Das Mikrofon ist beim Beitritt aus. Ein Klick auf einen Namen öffnet Lautstärke, Direktnachricht und, je nach Rolle, die Moderation. Push-to-Talk liegt auf F8 und wirkt nur im aktiven Fenster.
+`wyrmchime` ohne Argumente öffnet das Fenster. Name, Server und Einladung angeben, dann **Verbinden**. Du landest in der Vorhalle, dort gibt es nur Chat. Erst mit einem Klick auf einen Sprachraum bist du im Gespräch, anfangs mit ausgeschaltetem Mikrofon. **Verlassen** bringt dich zurück in die Vorhalle, **Trennen** beendet die Verbindung. Ein Klick auf einen Namen öffnet Lautstärke, Direktnachricht und, je nach Rolle, die Moderation.
+
+Die Raumliste zeigt, wer wo ist. Moderatoren verschieben Personen, indem sie sie auf einen anderen Raum ziehen. Ein Rechtsklick auf eine Person bietet je nach Rolle Sperren, Rechte, Rolle, Verschieben und Trennen an. Admins legen Räume mit dem Plus an und löschen sie per Rechtsklick. Wer gerade drin ist, kommt dabei in die Vorhalle.
+
+Für Push-to-Talk nimmst du in den Einstellungen eine beliebige Taste oder Maustaste ab der mittleren auf, vorgegeben ist F8. Sie wirkt auch, während ein Spiel aktiv ist: unter Linux, wenn der Benutzer in der Gruppe `input` ist, unter macOS mit erlaubter Eingabeüberwachung. Sonst wirkt sie nur im Wyrmchime-Fenster.
 
 Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter Wayland nur über die Büroklammer). Links auf YouTube, Vimeo, Twitch und andere öffnen sich auf der jeweiligen Plattform. Eigene Hintergründe liegen in `~/.wyrmchime/hintergruende`.
 
@@ -78,7 +82,7 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 - QUIC mit TLS 1.3 und verpflichtendem hybriden Schlüsselaustausch X25519MLKEM768. Der Client vertraut nur dem Zertifikat aus der Einladung.
 - Zugang braucht den 32-Byte-Schlüssel der Einladung. Jedes Gerät weist sich mit einem Ed25519-Schlüssel aus, dessen Signatur an die jeweilige TLS-Verbindung gebunden ist.
 - Rechte prüft allein der Server. Niemand kann Personen mit gleicher oder höherer Rolle verwalten.
-- Quelladressen werden vor dem Handshake bestätigt. Offene Handshakes, Nachrichten, Sprache und Bilder sind pro Verbindung begrenzt, ebenso gleichzeitige Verbindungen pro Identität (3).
+- Quelladressen werden vor dem Handshake bestätigt. Offene Handshakes, Nachrichten, Sprache und Bilder sind pro Verbindung begrenzt, und jede Identität ist nur einmal verbunden: Das neueste Fenster ersetzt das ältere.
 - Namen mit unsichtbaren oder die Schreibrichtung ändernden Zeichen werden abgelehnt. Im Chat steht die vom Server vergebene Nutzer-ID neben dem Namen.
 - Dateien erreichen nur die Personen, die auch die Nachricht sehen. Sie werden nach einem Tag und bei jedem Neustart gelöscht.
 - Vorschauen und GIFs holt der Server. Fremde Seiten sehen daher nie die Adresse eines Mitglieds, und der Server ruft nur öffentliche IPv4-Adressen auf, nie das eigene Netz.
@@ -102,11 +106,12 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 cargo audit
 ```
 
-Die Tests starten einen echten Server auf Loopback und prüfen unter anderem Rollen, Raumtrennung, Direktnachrichten, Freigaben, Sperren und einen vollen Raum. Zwei weitere Tests brauchen eine künstliche Umgebung:
+Die Tests starten einen echten Server auf Loopback und prüfen unter anderem Rollen, Raumtrennung, Direktnachrichten, Freigaben, Sperren und einen vollen Raum. Drei weitere Tests brauchen eine künstliche Umgebung, der letzte auch Schreibrechte auf `/dev/uinput`:
 
 ```bash
 xvfb-run -a env -u WAYLAND_DISPLAY ./build.sh test --lib virtual_display -- --ignored
 SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
+./build.sh test --lib sees_a_key -- --ignored
 ```
 
 ## Aufbau
@@ -117,6 +122,7 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 | `src/net/` | QUIC-Transport, Anmeldung, Identitäten und Datenbank |
 | `src/audio/` | Geräte, Opus, Jitterpuffer und Echofilter (AEC3) |
 | `src/video/` | Kamera, H.264, Hintergründe und Videoplayer |
+| `src/keys.rs` | Taste für Push-to-Talk, auch außerhalb des Fensters |
 | `src/screen.rs` | Bildschirmaufnahme mit angepasster Bildrate |
 | `src/transcript.rs` | Mitschrift auf dem Server |
 | `src/web.rs` | Linkvorschau und GIPHY |
@@ -124,11 +130,11 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 
 Die Oberfläche passt sich an: Unter 860 px Breite wechselt sie in ein einspaltiges Layout, ab 360 px ist sie nutzbar.
 
-Noch offen: mobile Apps, automatische Wiederverbindung, IPv6, globales Push-to-Talk, Hardware-Kodierung für Video und signierte Pakete.
+Noch offen: mobile Apps, automatische Wiederverbindung, IPv6, Hardware-Kodierung für Video und signierte Pakete.
 
 ## Fremde Bestandteile
 
-- Schriften und Symbole: [Inter](assets/Inter-LICENSE.txt), [Caladea](assets/Caladea-LICENSE.txt), [Noto Color Emoji](assets/NotoColorEmoji-LICENSE.txt) (OFL 1.1) und [Lucide](assets/Lucide-LICENSE.txt).
+- Schriften und Symbole: [Inter](assets/Inter-LICENSE.txt), [Noto Color Emoji](assets/NotoColorEmoji-LICENSE.txt) (OFL 1.1) und [Lucide](assets/Lucide-LICENSE.txt).
 - Freistellen der Person: [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (`assets/person.onnx`, GPL-3.0).
 - Mitschrift: Phonon 2.5 von Fermion Research auf Grundlage von NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0). Das Modell wird geladen, nicht mitgeliefert.
 - GIFs: Powered by GIPHY. Es gelten die Bedingungen von GIPHY für den eigenen Schlüssel.

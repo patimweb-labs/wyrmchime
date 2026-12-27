@@ -1,5 +1,7 @@
 #[cfg(feature = "desktop")]
 pub mod audio;
+#[cfg(feature = "desktop")]
+pub mod keys;
 pub mod net;
 #[cfg(feature = "desktop")]
 pub mod screen;
