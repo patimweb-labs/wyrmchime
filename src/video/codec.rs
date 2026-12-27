@@ -58,10 +58,14 @@ fn judge(size: (usize, usize), ok: bool) {
 type Pictures = Result<Vec<Vec<u8>>>;
 /// Lets an encoder show what it can do. Drivers differ too much to trust
 /// them blindly: our decoder has to see the same pictures again.
-fn prove(w: usize, h: usize, encode: &mut dyn FnMut(&Frame, bool, u64) -> Pictures) -> Result<()> {
+fn prove(
+    w: usize,
+    h: usize,
+    encode: &mut dyn FnMut(&Frame, bool, u64) -> Pictures,
+) -> Result<Duration> {
     let config = decoder::DecoderConfig::new().flush_after_decode(Flush::NoFlush);
     let mut d = decoder::Decoder::with_api_config(OpenH264API::from_source(), config)?;
-    let start = Instant::now();
+    let mut spent = Duration::ZERO;
     let shot = |i: usize| {
         let mut f = Frame::new(w, h);
         let [y, u, v] = f.planes_mut();
@@ -76,7 +80,10 @@ fn prove(w: usize, h: usize, encode: &mut dyn FnMut(&Frame, bool, u64) -> Pictur
     let shots: Vec<_> = (0..8).map(shot).collect();
     let (mut keys, mut shown) = (0, 0);
     for (i, f) in shots.iter().enumerate() {
-        for data in encode(f, i == 0 || i == 5, i as u64 * 33)? {
+        let start = Instant::now();
+        let all = encode(f, i == 0 || i == 5, i as u64 * 33)?;
+        spent += start.elapsed();
+        for data in all {
             keys += gpu::has(&data, 5) as u8;
             let options = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
             let Some(yuv) = d.decode_with_options(&data, options)? else {
@@ -103,8 +110,7 @@ fn prove(w: usize, h: usize, encode: &mut dyn FnMut(&Frame, bool, u64) -> Pictur
         }
     }
     ensure!(keys == 2 && shown >= 5, "{keys} keys, {shown} shown");
-    ensure!(start.elapsed() < Duration::from_secs(2), "slow");
-    Ok(())
+    Ok(spent)
 }
 fn open(screen: bool, w: usize, h: usize, fps: f32, bps: u32) -> Result<encoder::Encoder> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -187,7 +193,9 @@ impl Encoder {
         let result = || {
             if known.is_none() {
                 let mut c = gpu::Coder::open(w, h, self.fps, 4_000_000, false)?;
-                prove(w, h, &mut |f, key, ms| c.encode(f.planes(), key, ms))?;
+                let spent = prove(w, h, &mut |f, key, ms| c.encode(f.planes(), key, ms))?;
+                // Eight pictures, the first of which wakes the card up.
+                ensure!(spent < Duration::from_millis(1000), "slow: {spent:?}");
             }
             gpu::Coder::open(w, h, self.fps, self.bps, false)
         };
