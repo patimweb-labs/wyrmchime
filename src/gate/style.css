@@ -115,3 +115,5 @@ input[type=range]{padding:0;accent-color:var(--mint);border:0}
  .msg .react,.msg:hover .react{display:none}.msg.tapped .react{display:flex}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}.spin{animation-duration:3s}}
+.tick{display:flex;flex-direction:row;gap:10px;align-items:center}.tick input{width:20px;height:20px;flex:none;accent-color:var(--mint)}
+#install:empty{display:none}#install button{width:100%}

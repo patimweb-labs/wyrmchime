@@ -4,6 +4,7 @@ pub mod camera;
 pub mod codec;
 pub mod effects;
 pub mod frame;
+pub mod gpu;
 pub mod player;
 pub mod publish;
 pub mod rate;
@@ -65,6 +66,8 @@ pub struct Settings {
     pub overlay: Overlay,
     /// Shared screen: smooth motion instead of sharp text.
     pub motion: bool,
+    /// Encode on the graphics card, where that is possible.
+    pub gpu: bool,
     /// Show the cameras of the others.
     pub receive: bool,
 }
@@ -76,6 +79,7 @@ impl Default for Settings {
             background: Background::None,
             overlay: Overlay::default(),
             motion: false,
+            gpu: false,
             receive: true,
         }
     }

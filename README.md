@@ -75,6 +75,8 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 
 Auf TCP 7443 liegt eine Seite für den Browser. Browser geben Mikrofon und Kamera nur über HTTPS frei, davor gehört also ein Proxy wie nginx mit Zertifikat und eingeschalteten WebSockets. Admins erstellen die Links unter **Rechte und Räume → Einladen**. Läuft ein Link ab oder wird er widerrufen, verlieren Gäste, die darüber kamen, den Zugang. Wer eine Rolle bekommen hat, bleibt. Im Browser läuft der Ton über TCP und stockt auf schlechten Leitungen eher als in der App.
 
+**Auf dem Handy** lässt sich die Seite als App installieren: unter Android mit **Als App installieren**, auf dem iPhone über **Teilen → Zum Home-Bildschirm**, noch vor dem Beitreten. Das iPhone hält Mikrofon und Ton an, sobald die App im Hintergrund ist. Benachrichtigungen kommen nur, solange die App noch läuft.
+
 ### Sicherung
 
 Der Server legt jeden Tag eine Kopie von Einladung, Schlüssel und Datenbank in `einladung.wc.sicherungen` ab. Gegen einen Ausfall der Festplatte hilft nur eine Kopie an einem anderen Ort: Der Inhaber lädt sie unter **Rechte und Räume → Sicherung**, verschlüsselt mit einem Passwort. So kommt sie auf einen neuen Server:
@@ -99,6 +101,7 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 - **Klänge und Musik:** eigene MP3-, OGG-, FLAC-, WAV- und M4A-Dateien für alle im Raum abspielen.
 - **Flüstern:** Person anklicken → **Flüstern**. Andere im Raum und die Mitschrift bekommen nichts davon mit, der Server leitet die Sprache nur weiter.
 - **Overlay:** zeigt über dem Spiel, wer spricht (**Einstellungen → Allgemein**). Das Spiel muss im Fenster oder randlos laufen. Unter Wayland bleibt das Fenster nur vorn, wenn die App mit `WAYLAND_DISPLAY= wyrmchime` startet.
+- **Video über die Grafikkarte:** im Dialog zum Bildschirmteilen, unter Windows und macOS. Die Karte muss erst ein paar Testbilder richtig kodieren, sonst übernimmt der Prozessor. Unter Linux rechnet immer der Prozessor.
 
 ## Sicherheit
 

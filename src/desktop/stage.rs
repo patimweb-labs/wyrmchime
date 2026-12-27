@@ -426,6 +426,26 @@ impl App {
             }
         }
     }
+    /// Encoding by the graphics card, on systems where we can use it.
+    fn card_switch(&mut self, ui: &mut Ui) {
+        if cfg!(target_os = "linux") {
+            return;
+        }
+        let v = &mut self.profile.video;
+        switch(ui, &mut v.gpu, "Video mit der Grafikkarte kodieren");
+        if v.gpu {
+            hint(
+                ui,
+                match wyrmchime::video::codec::card() {
+                    None => "Entlastet den Prozessor. Die Karte wird beim Start kurz geprüft.",
+                    Some(true) => "Die Grafikkarte hat die Prüfung bestanden.",
+                    Some(false) => {
+                        "Die Grafikkarte hat die Prüfung nicht bestanden. Der Prozessor übernimmt."
+                    }
+                },
+            );
+        }
+    }
     fn camera_tab(&mut self, ui: &mut Ui) {
         let s = &mut self.profile.video;
         panels::device(
@@ -632,6 +652,7 @@ impl App {
             ) {
                 self.profile.video.motion = i == 1
             }
+            self.card_switch(ui);
             let room = (h - 330.).clamp(60., 420.);
             ScrollArea::vertical()
                 .max_height(room)

@@ -1,6 +1,6 @@
 [package]
 name = "wyrmchime"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Selbst gehosteter Sprachchat für die Spielrunde"
 license = "GPL-3.0-only"
@@ -54,6 +54,14 @@ xcap={version="0.9",optional=true}
 nokhwa={version="0.10",default-features=false,features=["input-native"],optional=true}
 sdl2={version="0.38",optional=true,features=["bundled","static-link"]}
 
+[target.'cfg(windows)'.dependencies]
+windows={version="0.62",features=["Win32_Media_MediaFoundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_Ole","Win32_System_Variant"],optional=true}
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-video-toolbox={version="0.3",optional=true}
+objc2-core-media={version="0.3",optional=true}
+objc2-core-video={version="0.3",optional=true}
+objc2-core-foundation={version="0.3",optional=true}
+
 [dev-dependencies]
 tungstenite="0.29"
 
@@ -61,7 +69,7 @@ tungstenite="0.29"
 default=["desktop","transcript"]
 # Speech recognition on the server; the model is loaded on first start.
 transcript=["dep:sherpa-onnx","dep:opus"]
-desktop=["dep:libc","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
+desktop=["dep:libc","dep:windows","dep:objc2-video-toolbox","dep:objc2-core-media","dep:objc2-core-video","dep:objc2-core-foundation","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
 
 # Audio, video and the person model are unusable without optimisation.
 [profile.dev.package."*"]

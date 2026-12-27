@@ -12,7 +12,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
  && cargo build --release --no-default-features --features transcript --locked \
  && rm -rf src
 COPY src src
-COPY assets/lang.tsv assets/Inter-Regular.ttf assets/Inter-SemiBold.ttf assets/lucide.ttf assets/
+COPY assets/lang.tsv assets/Inter-Regular.ttf assets/Inter-SemiBold.ttf assets/lucide.ttf assets/icon.png assets/
 RUN touch src/main.rs src/lib.rs \
  && cargo build --release --no-default-features --features transcript --locked
 

@@ -70,6 +70,43 @@ async function identity() {
   }
   return pair;
 }
+// ---- As an app on the phone
+const phone = {
+  installed: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true,
+  // iPads call themselves Macs.
+  apple: /iPhone|iPad|iPod/.test(navigator.userAgent) || navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1,
+  offer: null, worker: null, awake: null,
+  start() {
+    // An iPhone gives the installed app a memory of its own. Without this file
+    // it keeps the whole address, so the invitation comes along.
+    if (!this.apple) document.head.append(h('link', { rel: 'manifest', href: 'app.webmanifest' }));
+    navigator.serviceWorker?.register('sw.js').then(r => { this.worker = r; }, () => {});
+    addEventListener('beforeinstallprompt', e => { e.preventDefault(); this.offer = e; this.draw(); });
+    addEventListener('appinstalled', () => { this.offer = null; this.draw(); });
+  },
+  draw() { $('#install')?.replaceChildren(...this.button()); },
+  button() {
+    if (this.installed) return [];
+    if (this.offer) return [h('button', { type: 'button', onclick: async () => { const o = this.offer; this.offer = null; await o.prompt(); this.draw(); } }, icon('load'), t('Als App installieren'))];
+    return this.apple && S.link ? [h('span.dim', {}, t('Als App: erst teilen, dann „Zum Home-Bildschirm“, noch vor dem Beitreten.'))] : [];
+  },
+  /// Tells about messages while another app is in front.
+  tell(title, body) {
+    if (!document.hidden || !store.get('notify', false) || window.Notification?.permission !== 'granted') return;
+    this.worker?.showNotification(title, { body: body.slice(0, 200), icon: 'icon-192.png', tag: 'chat', renotify: true });
+  },
+  async notify(on) {
+    if (on && await window.Notification?.requestPermission() !== 'granted') { toast(t('Der Browser erlaubt keine Benachrichtigungen.')); return false; }
+    store.set('notify', on);
+    return on;
+  },
+  /// The screen stays on as long as there are pictures.
+  async light(on) {
+    if (!on) { this.awake?.release().catch(() => {}); this.awake = null; return; }
+    if (this.awake && !this.awake.released || document.hidden) return;
+    this.awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  },
+};
 async function proof(nonce, link) {
   const pair = await identity();
   const key = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
@@ -132,7 +169,7 @@ function connect() {
       S.lost = true; S.ready = false; S.me = 0; S.people.clear();
       stopVideo(); stopCamera(); stopShare(); audio.stop();
       draw();
-      setTimeout(() => { if (S.lost) connect(); }, [1000, 2000, 4000, 8000, 15000][Math.min(S.tries++, 4)]);
+      setTimeout(() => { if (S.lost && !S.ws) connect(); }, [1000, 2000, 4000, 8000, 15000][Math.min(S.tries++, 4)]);
     } else fail(t('Der Server nimmt keine Verbindung an.'));
   };
 }
@@ -241,10 +278,21 @@ function post(kind, from, id, more) {
   const p = S.people.get(from) || { uid: 0, name: '?' };
   S.chat.push({ kind, id, uid: p.uid, name: p.name, time: clock(), ...more });
   if (S.chat.length > 200) S.chat.shift();
-  if (document.hidden && from !== S.me) document.title = `(${++S.unread}) Wyrmchime`;
+  if (document.hidden && from !== S.me) {
+    document.title = `(${++S.unread}) Wyrmchime`;
+    const s = more.file ? more.file.name : more.text.startsWith('\u0002') ? more.text.split('\u0002').slice(1, 4).filter((_, i) => i !== 1).join(' = ') : more.text;
+    phone.tell(kind === 'from' ? `${p.name} (${t('Private Nachricht')})` : p.name, s);
+  }
   drawChat();
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { S.unread = 0; document.title = 'Wyrmchime'; } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  S.unread = 0; document.title = 'Wyrmchime';
+  // A phone cuts the connection in the pocket: do not wait for the next try.
+  if (S.lost && !S.ws) connect();
+  if (inCall()) audio.wake().catch(() => {});
+});
+setInterval(() => phone.light(S.ready && (S.watching || S.camera || !!$('.videos canvas'))), 3000);
 const HUES = ['#5b4a8a', '#3b5a8f', '#7a4a6a', '#2f6f73', '#8a5a34', '#4d6b3c', '#8a3f4a', '#46618a'];
 const face = (name, uid) => paint(h('span.face', {}, [...(name || '?')][0].toUpperCase()), uid);
 function paint(e, uid) { e.style.background = HUES[uid % HUES.length]; return e; }
@@ -641,7 +689,7 @@ function login(problem) {
   const form = h('form.form', { onsubmit: enter }, h('h1', {}, t('Der Runde beitreten')), h('span.dim', {}, t('Danach entscheidest du selbst, wann du in einen Sprachraum gehst.')),
     problem ? h('div.callout', { role: 'alert' }, icon('alert'), h('span', {}, problem)) : null,
     window.isSecureContext ? null : h('div.callout', {}, icon('alert'), h('span', {}, t('Diese Seite braucht HTTPS.'))),
-    h('label', {}, t('Anzeigename'), name), go);
+    h('label', {}, t('Anzeigename'), name), go, h('div', { id: 'install' }, phone.button()));
   $('#app').replaceChildren(h('div.login', {}, h('div.art', {}, h('div.brand', {}, h('img', { src: 'icon.png', alt: '' }), h('div', {}, h('b', {}, 'Wyrmchime'), t('Sprachchat für deine Spielrunde')))), form));
   if (!S.name) name.focus();
 }
@@ -726,7 +774,9 @@ async function settings() {
     h('option', { value: '' }, t('Systemstandard')), all.filter(d => d.deviceId !== 'default').map(d => h('option', { value: d.deviceId, selected: d.deviceId === audio.device }, d.label || t('Mikrofon'))));
   const range = h('input', { type: 'range', min: -80, max: -18, value: audio.gate, 'aria-label': t('Sprachschwelle'), oninput: () => { audio.gate = +range.value; db.textContent = range.value + ' dB'; store.set('gate', audio.gate); } });
   const db = h('span.dim', {}, audio.gate + ' dB');
-  dialog('sliders', t('Einstellungen'), t('Mikrofon'), list, h('div', {}, t('Sprachschwelle'), ' ', db), range, h('div.level', {}, h('i')));
+  const tell = h('input', { type: 'checkbox', checked: store.get('notify', false), onchange: async () => { tell.checked = await phone.notify(tell.checked); } });
+  dialog('sliders', t('Einstellungen'), t('Mikrofon'), list, h('div', {}, t('Sprachschwelle'), ' ', db), range, h('div.level', {}, h('i')),
+    window.Notification && phone.worker ? h('label.tick', {}, tell, t('Neue Nachrichten melden')) : null, h('div', { id: 'install' }, phone.button()));
 }
 function drawNotes() {
   const box = $('.notes');
@@ -762,4 +812,5 @@ function drawBar() {
 S.link = location.hash.slice(1);
 addEventListener('hashchange', () => { if (!S.ready && location.hash.length > 1) { S.link = location.hash.slice(1); login(); } });
 await language().catch(() => {});
+phone.start();
 login();

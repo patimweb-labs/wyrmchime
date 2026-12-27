@@ -118,7 +118,7 @@ fn run(
     let mut p = plan(media, set.hd, set.motion);
     let begin = Instant::now();
     let mut rate = Rate::new(p.start, p.min, p.max, begin);
-    let mut enc = Encoder::new(media == SCREEN, p.fps, rate.bps)?;
+    let mut enc = Encoder::new(media == SCREEN, p.fps, rate.bps, set.gpu)?;
     // Anywhere, so that a restart is not mistaken for old pictures.
     let mut seq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -153,10 +153,10 @@ fn run(
             enc.set_rate(rate.bps);
             (counted, bytes, held) = (now, 0, false);
             let new = settings();
-            if (new.motion, new.hd) != (set.motion, set.hd) {
+            if (new.motion, new.hd, new.gpu) != (set.motion, set.hd, set.gpu) {
                 p = plan(media, new.hd, new.motion);
                 rate = Rate::new(rate.bps.max(p.start / 2), p.min, p.max, now);
-                enc = Encoder::new(media == SCREEN, p.fps, rate.bps)?;
+                enc = Encoder::new(media == SCREEN, p.fps, rate.bps, new.gpu)?;
                 (level, key) = (0, true);
             }
             set = new;
@@ -215,23 +215,23 @@ fn run(
             frame = &composed;
         }
         let ms = begin.elapsed().as_millis() as u64;
-        let Some((is_key, data)) = enc.encode(frame, key, ms)? else {
-            continue;
-        };
-        key = false;
-        let mut msg = Vec::with_capacity(data.len() + 6);
-        msg.extend([12, room, media, is_key as u8]);
-        msg.extend(seq.to_be_bytes());
-        msg.extend(data);
-        if !is_key {
-            size = (size * 7 + msg.len()) / 8;
-        }
-        seq = seq.wrapping_add(1);
-        bytes += msg.len();
-        if !out.send(msg.into(), media == CAM) {
-            // The next pictures would build on one that nobody has.
-            (key, held) = (true, true);
-            next = now + Duration::from_millis(100);
+        for (is_key, data) in enc.encode(frame, key, ms)? {
+            key &= !is_key;
+            let mut msg = Vec::with_capacity(data.len() + 6);
+            msg.extend([12, room, media, is_key as u8]);
+            msg.extend(seq.to_be_bytes());
+            msg.extend(data);
+            if !is_key {
+                size = (size * 7 + msg.len()) / 8;
+            }
+            seq = seq.wrapping_add(1);
+            bytes += msg.len();
+            if !out.send(msg.into(), media == CAM) {
+                // The next pictures would build on one that nobody has.
+                (key, held) = (true, true);
+                next = now + Duration::from_millis(100);
+                break;
+            }
         }
     }
     Ok(())

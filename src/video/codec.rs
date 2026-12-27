@@ -1,6 +1,7 @@
 //! H.264 through OpenH264, built from source. Only changes travel; a complete
 //! picture (key frame) follows when somebody needs one.
 use super::frame::{self, Frame};
+use super::gpu;
 use anyhow::{ensure, Result};
 use openh264::{
     decoder::{self, DecodeOptions, Flush},
@@ -9,7 +10,8 @@ use openh264::{
     OpenH264API, Timestamp,
 };
 use openh264_sys2 as sys;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 impl YUVSource for Frame {
@@ -35,6 +37,74 @@ pub struct Encoder {
     screen: bool,
     fps: f32,
     bps: u32,
+    /// Asked for the graphics card, and what came of it.
+    wish: bool,
+    card: Option<gpu::Coder>,
+    /// It was told to make a key frame and has not delivered it yet.
+    asked: bool,
+}
+/// Sizes that the graphics card has passed or failed.
+static PROVEN: Mutex<Option<HashMap<(usize, usize), bool>>> = Mutex::new(None);
+/// Whether the graphics card works: None if nobody has tried it yet.
+pub fn card() -> Option<bool> {
+    let known = PROVEN.lock().unwrap();
+    let known = known.as_ref().filter(|k| !k.is_empty())?;
+    Some(known.values().all(|ok| *ok))
+}
+fn judge(size: (usize, usize), ok: bool) {
+    let mut known = PROVEN.lock().unwrap();
+    known.get_or_insert_default().insert(size, ok);
+}
+type Pictures = Result<Vec<Vec<u8>>>;
+/// Lets an encoder show what it can do. Drivers differ too much to trust
+/// them blindly: our decoder has to see the same pictures again.
+fn prove(w: usize, h: usize, encode: &mut dyn FnMut(&Frame, bool, u64) -> Pictures) -> Result<()> {
+    let config = decoder::DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+    let mut d = decoder::Decoder::with_api_config(OpenH264API::from_source(), config)?;
+    let start = Instant::now();
+    let shot = |i: usize| {
+        let mut f = Frame::new(w, h);
+        let [y, u, v] = f.planes_mut();
+        for (j, p) in y.iter_mut().enumerate() {
+            let (x, y) = (j % w * 100 / w, j / w * 100 / h);
+            *p = 30 + ((x + y + i * 9) % 190) as u8;
+        }
+        u.fill(90 + i as u8);
+        v.fill(150);
+        f
+    };
+    let shots: Vec<_> = (0..8).map(shot).collect();
+    let (mut keys, mut shown) = (0, 0);
+    for (i, f) in shots.iter().enumerate() {
+        for data in encode(f, i == 0 || i == 5, i as u64 * 33)? {
+            keys += gpu::has(&data, 5) as u8;
+            let options = DecodeOptions::new().flush_after_decode(Flush::NoFlush);
+            let Some(yuv) = d.decode_with_options(&data, options)? else {
+                continue;
+            };
+            ensure!(yuv.dimensions() == (w, h), "size");
+            let far = |f: &Frame| {
+                let plane = |seen: &[u8], row: usize, own: &[u8], w: usize| {
+                    let rows = seen.chunks(row).zip(own.chunks(w)).step_by(7);
+                    let sum: u64 = rows
+                        .flat_map(|(a, b)| a.iter().zip(b))
+                        .map(|(a, b)| a.abs_diff(*b) as u64)
+                        .sum();
+                    sum as f32 * 7. / own.len() as f32
+                };
+                let ([y, u, v], (sy, su, sv)) = (f.planes(), yuv.strides());
+                plane(yuv.y(), sy, y, w)
+                    .max(plane(yuv.u(), su, u, w / 2))
+                    .max(plane(yuv.v(), sv, v, w / 2))
+            };
+            let near = shots.iter().map(far).fold(f32::MAX, f32::min);
+            ensure!(near < 6., "wrong picture: {near}");
+            shown += 1;
+        }
+    }
+    ensure!(keys == 2 && shown >= 5, "{keys} keys, {shown} shown");
+    ensure!(start.elapsed() < Duration::from_secs(2), "slow");
+    Ok(())
 }
 fn open(screen: bool, w: usize, h: usize, fps: f32, bps: u32) -> Result<encoder::Encoder> {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -71,13 +141,16 @@ fn open(screen: bool, w: usize, h: usize, fps: f32, bps: u32) -> Result<encoder:
     Ok(e)
 }
 impl Encoder {
-    pub fn new(screen: bool, fps: f32, bps: u32) -> Result<Self> {
+    pub fn new(screen: bool, fps: f32, bps: u32, wish: bool) -> Result<Self> {
         Ok(Self {
             inner: open(screen, 640, 360, fps, bps)?,
             size: (0, 0),
             screen,
             fps,
             bps,
+            wish,
+            card: None,
+            asked: false,
         })
     }
     pub fn set_rate(&mut self, bps: u32) {
@@ -85,6 +158,9 @@ impl Encoder {
             return;
         }
         self.bps = bps;
+        if let Some(c) = &mut self.card {
+            return c.set_rate(bps);
+        }
         if self.size == (0, 0) {
             return;
         }
@@ -100,8 +176,61 @@ impl Encoder {
             );
         }
     }
-    /// None if the encoder left this picture out to keep its bit rate.
-    pub fn encode(&mut self, f: &Frame, key: bool, ms: u64) -> Result<Option<(bool, Vec<u8>)>> {
+    fn try_card(&mut self, w: usize, h: usize) {
+        self.card = None;
+        // Small pictures are no work, and some cards refuse them.
+        if !self.wish || w * h < 640 * 360 {
+            return;
+        }
+        let known = PROVEN.lock().unwrap();
+        let known = known.as_ref().and_then(|k| k.get(&(w, h)).copied());
+        let result = || {
+            if known.is_none() {
+                let mut c = gpu::Coder::open(w, h, self.fps, 4_000_000, false)?;
+                prove(w, h, &mut |f, key, ms| c.encode(f.planes(), key, ms))?;
+            }
+            gpu::Coder::open(w, h, self.fps, self.bps, false)
+        };
+        if known == Some(false) {
+            return;
+        }
+        match result() {
+            Ok(c) => {
+                judge((w, h), true);
+                (self.card, self.asked) = (Some(c), false);
+            }
+            Err(e) => {
+                eprintln!("Wyrmchime · H.264 ohne Grafikkarte: {e:#}");
+                judge((w, h), false)
+            }
+        }
+    }
+    /// Nothing if the encoder left this picture out to keep its bit rate.
+    /// A graphics card may be one picture behind.
+    pub fn encode(&mut self, f: &Frame, key: bool, ms: u64) -> Result<Vec<(bool, Vec<u8>)>> {
+        let new = self.size != (f.w, f.h);
+        if new {
+            self.try_card(f.w, f.h);
+        }
+        if let Some(c) = &mut self.card {
+            self.size = (f.w, f.h);
+            let ask = (key || new) && !self.asked;
+            self.asked |= ask;
+            match c.encode(f.planes(), ask, ms) {
+                Ok(all) => {
+                    let all = all.into_iter().map(|d| (gpu::has(&d, 5), d));
+                    let all: Vec<_> = all.collect();
+                    self.asked &= !all.iter().any(|d| d.0);
+                    return Ok(all);
+                }
+                Err(e) => {
+                    eprintln!("Wyrmchime · H.264 ohne Grafikkarte: {e:#}");
+                    judge(self.size, false);
+                    self.card = None;
+                    self.size = (0, 0);
+                }
+            }
+        }
         if self.size != (f.w, f.h) {
             self.inner = open(self.screen, f.w, f.h, self.fps, self.bps)?;
             self.size = (f.w, f.h);
@@ -112,7 +241,10 @@ impl Encoder {
         let kind = out.frame_type();
         let data = out.to_vec();
         let key = matches!(kind, encoder::FrameType::IDR);
-        Ok((!data.is_empty()).then_some((key, data)))
+        Ok((!data.is_empty())
+            .then_some((key, data))
+            .into_iter()
+            .collect())
     }
 }
 
@@ -223,12 +355,12 @@ pub(crate) mod tests {
     }
     #[test]
     fn order_loss_and_recovery() -> Result<()> {
-        let mut e = Encoder::new(false, 30., 600_000)?;
+        let mut e = Encoder::new(false, 30., 600_000, false)?;
         let mut packets = vec![];
         for i in 0..12 {
             packets.push(
                 e.encode(&moving(i, 320, 180), i == 8, i as u64 * 33)?
-                    .unwrap(),
+                    .remove(0),
             );
         }
         assert!(packets[0].0 && packets[8].0 && !packets[3].0);
@@ -270,8 +402,8 @@ pub(crate) mod tests {
     #[test]
     fn garbage_from_others_does_no_harm() -> Result<()> {
         let mut d = Decoder::new()?;
-        let mut e = Encoder::new(false, 30., 600_000)?;
-        let good = e.encode(&moving(0, 320, 180), true, 0)?.unwrap().1;
+        let mut e = Encoder::new(false, 30., 600_000, false)?;
+        let good = e.encode(&moving(0, 320, 180), true, 0)?.remove(0).1;
         let mut x = 1u32;
         for i in 0..300u16 {
             let mut bad = good.clone();
@@ -286,13 +418,45 @@ pub(crate) mod tests {
         Ok(())
     }
     #[test]
+    fn a_card_has_to_prove_itself() -> Result<()> {
+        let fresh = || Encoder::new(false, 30., 2_000_000, false);
+        let strip = |v: Vec<(bool, Vec<u8>)>| v.into_iter().map(|d| d.1).collect::<Vec<_>>();
+        let mut e = fresh()?;
+        prove(640, 360, &mut |f, key, ms| Ok(strip(e.encode(f, key, ms)?)))?;
+        // One that forgets key frames, mixes up colours, or says nothing.
+        let mut e = fresh()?;
+        let r = prove(640, 360, &mut |f, _, ms| Ok(strip(e.encode(f, false, ms)?)));
+        assert!(r.is_err());
+        let mut e = fresh()?;
+        let r = prove(640, 360, &mut |f, key, ms| {
+            let mut g = f.clone();
+            let [_, u, v] = g.planes_mut();
+            u.swap_with_slice(v);
+            Ok(strip(e.encode(&g, key, ms)?))
+        });
+        assert!(r.is_err());
+        assert!(prove(640, 360, &mut |_, _, _| Ok(vec![])).is_err());
+        Ok(())
+    }
+    /// The encoder of the system itself, so that this runs without a card.
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn the_system_can_encode() -> Result<()> {
+        for (w, h) in [(1280, 720), (1920, 1080)] {
+            let mut c = gpu::Coder::open(w, h, 30., 4_000_000, true)?;
+            c.set_rate(3_000_000);
+            prove(w, h, &mut |f, key, ms| c.encode(f.planes(), key, ms))?;
+        }
+        Ok(())
+    }
+    #[test]
     fn bit_rate_is_kept_and_can_change() -> Result<()> {
         for screen in [false, true] {
-            let mut e = Encoder::new(screen, 30., 900_000)?;
+            let mut e = Encoder::new(screen, 30., 900_000, false)?;
             let run = |from: usize, e: &mut Encoder| -> Result<usize> {
                 let mut n = 0;
                 for i in from..from + 90 {
-                    if let Some((_, d)) = e.encode(&moving(i, 640, 360), false, i as u64 * 33)? {
+                    for (_, d) in e.encode(&moving(i, 640, 360), false, i as u64 * 33)? {
                         n += d.len()
                     }
                 }

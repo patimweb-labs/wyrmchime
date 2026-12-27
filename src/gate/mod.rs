@@ -69,6 +69,14 @@ pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool:
         .route("/worklet.js", file!("worklet.js", JS))
         .route("/style.css", file!("style.css", "text/css; charset=utf-8"))
         .route("/icon.png", file!("icon.png", "image/png"))
+        .route("/icon-192.png", file!("icon-192.png", "image/png"))
+        .route("/icon-512.png", file!("../../assets/icon.png", "image/png"))
+        .route("/icon-rund.png", file!("icon-rund.png", "image/png"))
+        .route("/sw.js", file!("sw.js", JS))
+        .route(
+            "/app.webmanifest",
+            file!("app.webmanifest", "application/manifest+json"),
+        )
         .route("/bild.webp", file!("bild.webp", "image/webp"))
         .route(
             "/lang.tsv",
