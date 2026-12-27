@@ -2,11 +2,11 @@
 
 Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopclient stecken in einem Rust-Programm für Windows, macOS und Linux. Wer nichts installieren will, kommt per Einladungslink mit dem Browser dazu. Der Server braucht nur einen einzigen Port und nimmt bis zu 64 Verbindungen an.
 
-![Raum mit Kameras und Chat](docs/main.png)
+![Raum mit Chat und Würfeln](docs/main.png)
 
-| Beitreten | Bildschirm teilen | Kompakt |
-| --- | --- | --- |
-| ![Beitreten](docs/login.png) | ![Bildschirm teilen](docs/share.png) | ![Kompakt](docs/compact.png) |
+| Beitreten | Bildschirm teilen | Kompakt | Handy |
+| --- | --- | --- | --- |
+| ![Beitreten](docs/login.png) | ![Bildschirm teilen](docs/share.png) | ![Kompakt](docs/compact.png) | ![Handy](docs/handy.png) |
 
 - **Sprache:** Räume mit Rollen, Echofilter, einstellbaren Mikrofonfiltern und Lautstärke pro Person.
 - **Video:** Webcams und Bildschirmfreigabe als H.264. Wer nicht zuschaut, bekommt auch keine Daten. Auf Wunsch sitzt die eigene Kamera wie im Stream in einer Ecke der Freigabe.
