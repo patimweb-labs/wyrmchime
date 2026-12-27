@@ -123,6 +123,7 @@ mod tests {
             include_str!("../video/camera.rs"),
             include_str!("../video/scenes.rs"),
             include_str!("../audio/mod.rs"),
+            include_str!("../audio/deck.rs"),
         ];
         let mut missing = vec![];
         for src in sources {

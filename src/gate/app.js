@@ -26,7 +26,7 @@ function h(tag, attrs, ...kids) {
 const ICONS = {
   ban: 'e051', beer: 'e2cf', check: 'e06c', alert: 'e077', cup: 'e096', crown: 'e1d6', door: 'e3d6', load: 'e0b2', eye: 'e0ba', eyeoff: 'e0bb',
   deaf: 'e629', ears: 'e0f1', info: 'e0f9', hall: 'e23a', lock: 'e10b', enter: 'e10d', leave: 'e10e', big: 'e113', chat: 'e116', mic: 'e118', micoff: 'e119',
-  share: 'e422', shareoff: 'e1dc', clip: 'e12d', send: 'e4f2', sliders: 'e29a', shield: 'e158', swords: 'e2b4', users: 'e1a4', video: 'e1a5', videooff: 'e1a6', x: 'e1b2', captions: 'e3a4',
+  share: 'e422', shareoff: 'e1dc', clip: 'e12d', send: 'e4f2', sliders: 'e29a', shield: 'e158', swords: 'e2b4', users: 'e1a4', video: 'e1a5', videooff: 'e1a6', x: 'e1b2', captions: 'e3a4', dices: 'e2c5',
 };
 const icon = n => h('span.i', { 'aria-hidden': 'true' }, String.fromCodePoint(parseInt(ICONS[n], 16)));
 
@@ -81,7 +81,7 @@ async function proof(nonce, link) {
 // ---- State
 const S = {
   ws: null, ready: false, lost: false, me: 0, uid: 0, room: LOBBY, rooms: {}, people: new Map(), chat: [],
-  muted: true, deaf: false, away: false, speaking: new Map(), gains: new Map(), source: 0, viewers: 0, watching: false,
+  muted: true, deaf: false, away: false, speaking: new Map(), whispers: new Map(), gains: new Map(), source: 0, viewers: 0, watching: false,
   camera: false, sharing: false, transcript: 3, declined: false, dm: 0, rtt: 0, unread: 0,
   name: store.get('name', ''), link: '', tries: 0, back: null,
 };
@@ -154,7 +154,7 @@ function handle(kind, d) {
       S.uid = +text(d);
       go(S.back ? S.back.room : LOBBY);
       break;
-    case 2: audio.play(d[0], d[1], d.subarray(4)); break;
+    case 2: audio.play(d[0], d[1] & 127, d.subarray(4)); if (d[1] & 128) S.whispers.set(d[0], performance.now()); break;
     case 3: person(d[0], d[1], json(d.subarray(2))); break;
     case 4: post('room', d[0], u32(d.subarray(1)), { text: text(d.subarray(5)) }); break;
     case 5:
@@ -250,6 +250,11 @@ const face = (name, uid) => paint(h('span.face', {}, [...(name || '?')][0].toUpp
 function paint(e, uid) { e.style.background = HUES[uid % HUES.length]; return e; }
 /// Links become clickable, everything else stays text.
 function linked(s) {
+  // A roll of the server. Nobody can type this sign.
+  if (s.startsWith('\u0002')) {
+    const [, what, each, total] = s.split('\u0002');
+    return [h('span.roll', {}, icon('dices'), h('b', {}, total), `${what} · ${each}`)];
+  }
   return s.split(/(https?:\/\/[^\s<>"]+)/).map((p, i) => i % 2 ? h('a', { href: p, target: '_blank', rel: 'noopener noreferrer' }, p) : p);
 }
 const EMOJI = ['👍', '❤', '😂', '🎉', '🐉'];
@@ -445,7 +450,10 @@ const audio = {
 };
 setInterval(() => {
   const now = performance.now();
-  for (const e of document.querySelectorAll('[data-slot]')) e.classList.toggle('talks', now - (S.speaking.get(+e.dataset.slot) || -1e9) < 300);
+  for (const e of document.querySelectorAll('[data-slot]')) {
+    e.classList.toggle('talks', now - (S.speaking.get(+e.dataset.slot) || -1e9) < 300);
+    e.classList.toggle('whispers', now - (S.whispers.get(+e.dataset.slot) || -1e9) < 300);
+  }
   const l = $('.level i'); if (l) l.style.width = audio.level * 100 + '%';
 }, 80);
 

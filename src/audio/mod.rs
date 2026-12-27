@@ -1,5 +1,6 @@
 // Device callbacks only exchange bounded sample blocks. Network, codec, echo
 // cancellation and UI never block an audio callback.
+pub mod deck;
 mod filter;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -8,7 +9,7 @@ use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use sdl2::audio::{AudioCallback, AudioDevice, AudioSpecDesired};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -122,6 +123,14 @@ pub fn encoder(rate: i32, loss: u8) -> Result<Encoder> {
     e.set_dtx(true)?;
     Ok(e)
 }
+/// Voice settings would tear music apart.
+fn music_encoder() -> Result<Encoder> {
+    let mut e = Encoder::new(48000, Channels::Mono, Application::Audio)?;
+    e.set_bitrate(Bitrate::Bits(96000))?;
+    e.set_inband_fec(true)?;
+    e.set_packet_loss_perc(3)?;
+    Ok(e)
+}
 fn configure(e: &mut Encoder, rate: i32, loss: u8) -> Result<()> {
     e.set_bitrate(Bitrate::Bits(rate.clamp(12000, 64000)))?;
     e.set_inband_fec(loss > 0)?;
@@ -211,6 +220,13 @@ pub trait Source: Send + Sync {
 }
 pub struct Engine {
     pub extra: Option<std::sync::Arc<dyn Source>>,
+    /// Own sounds for the room. While they play, a clock sets the pace
+    /// instead of the microphone, which may be closed.
+    pub deck: std::sync::Arc<deck::Deck>,
+    music: Encoder,
+    beat: Option<Instant>,
+    voices: VecDeque<[f32; 960]>,
+    heard: VecDeque<f32>,
     mic: Option<AudioDevice<Collector>>,
     speakers: AudioDevice<Playback>,
     monitor: Option<AudioDevice<Collector>>,
@@ -283,6 +299,11 @@ impl Engine {
         speakers.resume();
         Ok(Self {
             extra: None,
+            deck: Default::default(),
+            music: music_encoder()?,
+            beat: None,
+            voices: VecDeque::new(),
+            heard: VecDeque::new(),
             mic: None,
             speakers,
             monitor,
@@ -345,6 +366,7 @@ impl Engine {
         listen: bool,
         talk: bool,
         testing: bool,
+        play: bool,
     ) -> Result<Vec<Vec<u8>>> {
         let mut packets = Vec::new();
         let active = talk || testing;
@@ -388,6 +410,10 @@ impl Engine {
             if let Some(e) = &self.extra {
                 e.mix(&mut mix)
             }
+            let n = self.heard.len().min(960);
+            for (x, s) in mix.iter_mut().zip(self.heard.drain(..n)) {
+                *x += s
+            }
             for x in &mut mix {
                 if self.tone > 0 {
                     let t = (28800 - self.tone) as f32 / 48000.;
@@ -408,7 +434,12 @@ impl Engine {
                 f.render(&block)?
             }
         }
+        let music = play && self.deck.active();
         if !active {
+            if music {
+                self.speaking = false;
+            }
+            self.play(music, &mut packets)?;
             return Ok(packets);
         }
         if self
@@ -447,13 +478,55 @@ impl Engine {
             self.speaking = self.hang > 0;
             if self.speaking {
                 self.hang -= 1;
+                if music {
+                    if self.voices.len() > 3 {
+                        self.voices.pop_front();
+                    }
+                    self.voices.push_back(frame);
+                    continue;
+                }
                 let mut data = vec![0; 400];
                 let n = self.enc.encode_float(&frame, &mut data)?;
                 data.truncate(n);
                 packets.push(data);
             }
         }
+        self.play(music, &mut packets)?;
         Ok(packets)
+    }
+    /// Sends own sounds together with the own voice, 20 ms at a time.
+    fn play(&mut self, on: bool, packets: &mut Vec<Vec<u8>>) -> Result<()> {
+        if !on {
+            self.beat = None;
+            self.voices.clear();
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut beat = self.beat.unwrap_or(now);
+        if now.duration_since(beat) > Duration::from_millis(200) {
+            beat = now;
+        }
+        while beat <= now {
+            beat += Duration::from_millis(20);
+            let mut frame = self.deck.pull();
+            // Not more than a short delay for the own ears.
+            if self.heard.len() < 4800 {
+                self.heard.extend(frame);
+            }
+            if let Some(voice) = self.voices.pop_front() {
+                for (x, v) in frame.iter_mut().zip(voice) {
+                    // The voice stays on top of the music.
+                    *x = *x * 0.5 + v
+                }
+            }
+            let frame = frame.map(|x| x.clamp(-1., 1.));
+            let mut data = vec![0; 400];
+            let n = self.music.encode_float(&frame, &mut data)?;
+            data.truncate(n);
+            packets.push(data);
+        }
+        self.beat = Some(beat);
+        Ok(())
     }
 }
 fn rms(x: &[f32]) -> f32 {

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{look, round, Tone};
 use widgets::*;
+use wyrmchime::audio::deck;
 use wyrmchime::keys;
 use wyrmchime::server::{valid_name, Person, LOBBY, MUTE};
 use wyrmchime::update::{self, State, Updater};
@@ -73,6 +74,8 @@ pub fn open() -> anyhow::Result<()> {
         .with_app_id("wyrmchime")
         .with_inner_size(FULL.1)
         .with_min_inner_size(FULL.0)
+        // Only the overlay is, but all windows share this choice.
+        .with_transparent(true)
         .with_icon(IconData {
             width: icon.width(),
             height: icon.height(),
@@ -103,6 +106,7 @@ enum Dialog {
     /// One picture from the chat, large.
     Picture([u8; 16], u64),
     Film,
+    Sounds,
 }
 /// What came back from a system dialog.
 enum Picked {
@@ -110,6 +114,7 @@ enum Picked {
     /// Something went wrong with a picture.
     Backgrounds(Option<String>),
     Saved(Option<String>),
+    Sounds(Option<String>),
     Files(Vec<PathBuf>, u8),
     Target(session::Shared, Option<PathBuf>),
 }
@@ -127,6 +132,11 @@ struct App {
     secret: String,
     packing: Option<u32>,
     days: usize,
+    /// Own sounds, and whether the next one repeats.
+    sounds: Vec<String>,
+    again: bool,
+    /// Number of dice and bonus.
+    dice: (u8, i8),
     /// The session tells about new messages.
     telling: bool,
     /// When to look for a new version again.
@@ -197,6 +207,9 @@ impl App {
             secret: String::new(),
             packing: None,
             days: 1,
+            sounds: vec![],
+            again: false,
+            dice: (1, 0),
             telling: false,
             search_at: Instant::now(),
             later: String::new(),
@@ -881,6 +894,10 @@ fn invite_dialog() -> Option<PathBuf> {
         .pick_file()
 }
 impl eframe::App for App {
+    /// The window can be transparent for the sake of the overlay, but is not.
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        look().bg.to_normalized_gamma_f32()
+    }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let next = self.session.view.lock().unwrap().clone();
         if let Some(choice) = self.picker.as_ref().map(|rx| rx.try_recv()) {
@@ -894,6 +911,12 @@ impl eframe::App for App {
                         Picked::Invite(None) => (),
                         Picked::Backgrounds(e) => {
                             self.thumb_rx = None;
+                            if let Some(e) = e {
+                                self.say(server_text(&e))
+                            }
+                        }
+                        Picked::Sounds(e) => {
+                            self.sounds = deck::own();
                             if let Some(e) = e {
                                 self.say(server_text(&e))
                             }
@@ -986,6 +1009,7 @@ impl eframe::App for App {
         self.dialogs(ui);
         self.updates(ui.ctx());
         self.lost(ui.ctx());
+        self.overlay(ui.ctx());
         if !self.profile.plain_pointer {
             self.pointers.apply(ui.ctx());
         }

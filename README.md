@@ -93,6 +93,13 @@ Für Push-to-Talk nimmst du in den Einstellungen eine beliebige Taste oder Maust
 
 Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter Wayland nur über die Büroklammer). Links auf YouTube, Vimeo, Twitch und andere öffnen sich auf der jeweiligen Plattform. Eigene Hintergründe liegen in `~/.wyrmchime/hintergruende`.
 
+### Für die Spielrunde
+
+- **Würfeln:** über den Würfelknopf oder im Chat, zum Beispiel `/w 2w20h1+5` (zwei Würfel, der höhere zählt, plus 5). `/r 2d20` geht auch. Der Server würfelt, ein Ergebnis lässt sich also nicht fälschen.
+- **Klänge und Musik:** eigene MP3-, OGG-, FLAC-, WAV- und M4A-Dateien für alle im Raum abspielen.
+- **Flüstern:** Person anklicken → **Flüstern**. Andere im Raum und die Mitschrift bekommen nichts davon mit, der Server leitet die Sprache nur weiter.
+- **Overlay:** zeigt über dem Spiel, wer spricht (**Einstellungen → Allgemein**). Das Spiel muss im Fenster oder randlos laufen. Unter Wayland bleibt das Fenster nur vorn, wenn die App mit `WAYLAND_DISPLAY= wyrmchime` startet.
+
 ## Sicherheit
 
 **Was geschützt ist**
@@ -146,6 +153,8 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 | `src/audio/` | Geräte, Opus, Jitterpuffer und Echofilter (AEC3) |
 | `src/video/` | Kamera, H.264, Hintergründe und Videoplayer |
 | `src/gate/` | Web-Client: Seite, WebSocket, Dateien |
+| `src/dice.rs` | Würfelformeln |
+| `src/audio/deck.rs` | Klänge und Musik |
 | `src/backup.rs` | Sicherung und Wiederherstellung |
 | `src/update.rs` | Updates suchen, prüfen und einspielen |
 | `src/keys.rs` | Taste für Push-to-Talk, auch außerhalb des Fensters |

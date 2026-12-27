@@ -36,7 +36,7 @@ fn disk_audio() -> Result<()> {
         let ms = start.elapsed().as_millis();
         let active = (800..2100).contains(&ms);
         let test = ms < 700;
-        let frames = engine.step(&sys, true, active, test)?;
+        let frames = engine.step(&sys, true, active, test, false)?;
         if test {
             level = level.max(engine.level);
         }

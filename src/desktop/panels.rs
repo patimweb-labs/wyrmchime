@@ -1,5 +1,5 @@
 use super::*;
-use wyrmchime::audio::Settings;
+use wyrmchime::audio::{deck, Settings};
 use wyrmchime::server::{
     room_lock, Guest, Room, ACTIONS, AGREES, CAMERA, LOBBY, NO_COUNCIL, NO_GAME, NO_VIDEO, ROLES,
     SCRIBES, SILENT,
@@ -270,6 +270,16 @@ impl App {
         }
         if !self.in_call() {
             return;
+        }
+        let tone = if self.session.deck.active() {
+            Tone::On
+        } else {
+            Tone::Plain
+        };
+        let sounds = icon_btn(icons::MUSIC, "Klänge und Musik", tone);
+        if ui.add(sounds).clicked() {
+            self.sounds = deck::own();
+            self.show(Dialog::Sounds)
         }
         if self.v.source == self.v.me {
             if ui
@@ -895,6 +905,15 @@ impl App {
                 &server_text(&self.v.audio_error),
             );
         }
+        if self.v.whisper != 0 {
+            let name = self.v.display(self.v.whisper);
+            let text = tf("Du flüsterst mit {}. Nur ihr beide hört es.", &[&name]);
+            callout(ui, icons::EAR, look().gold, &text);
+            let end = btn(icons::X, "Nicht mehr flüstern", Tone::Plain);
+            if ui.add(end).clicked() {
+                self.session.act(Action::Whisper(0))
+            }
+        }
         if self.v.source == 0 {
             return;
         }
@@ -1039,6 +1058,206 @@ impl App {
                 self.v.chat = chat;
             });
     }
+    /// Dice by click. By hand it is `/w 2w20+5`.
+    fn dice_menu(&mut self, ui: &mut Ui) {
+        let b = ui.add(icon_btn(icons::DICES, "Würfeln", Tone::Plain));
+        Popup::from_toggle_button_response(&b)
+            .align(RectAlign::TOP_START)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(250.);
+                ui.horizontal(|ui| {
+                    ui.label(t("Anzahl"));
+                    ui.add(DragValue::new(&mut self.dice.0).range(1..=20));
+                    ui.add_space(10.);
+                    ui.label(t("Bonus"));
+                    ui.add(DragValue::new(&mut self.dice.1).range(-50..=50));
+                });
+                ui.add_space(4.);
+                let mut rolled = false;
+                for row in [&[4, 6, 8, 10][..], &[12, 20, 100]] {
+                    ui.horizontal(|ui| {
+                        for sides in row {
+                            let label = format!("W{sides}");
+                            let tone = if *sides == 20 {
+                                Tone::Primary
+                            } else {
+                                Tone::Plain
+                            };
+                            if !ui.add(btn("", &label, tone)).clicked() {
+                                continue;
+                            }
+                            let (n, bonus) = self.dice;
+                            let text = match bonus {
+                                0 => format!("/w {n}w{sides}"),
+                                _ => format!("/w {n}w{sides}{bonus:+}"),
+                            };
+                            let mut msg = match self.dm {
+                                0 => vec![4],
+                                to => vec![15, to],
+                            };
+                            msg.extend(text.as_bytes());
+                            self.session.act(Action::Send(msg));
+                            rolled = true;
+                        }
+                    });
+                }
+                hint(
+                    ui,
+                    "Oder schreib /w 2w20h1+5: zwei Würfel, der höhere zählt.",
+                );
+                if rolled {
+                    ui.close()
+                }
+            });
+    }
+    fn sounds_dialog(&mut self, ctx: &Context) {
+        let max = (ctx.content_rect().height() - 330.).max(110.);
+        let deck = self.session.deck.clone();
+        let (close, ()) = modal(ctx, icons::MUSIC, "Klänge und Musik", 420., |ui| {
+            hint(
+                ui,
+                "Alle im Raum hören es über deine Stimme, auch wenn dein Mikrofon aus ist.",
+            );
+            if self.me().rights & MUTE != 0 {
+                hint(ui, "Ein Moderator hat dein Mikrofon gesperrt.");
+            }
+            let mut v = deck.volume();
+            let shown = format!("{:.0} %", v * 100.);
+            if slide(ui, "Lautstärke", shown, Slider::new(&mut v, 0.0..=1.0)).changed() {
+                deck.set_volume(v)
+            }
+            switch(ui, &mut self.again, "Wiederholen");
+            ui.add_space(4.);
+            let now = deck.names();
+            let mut gone = None;
+            ScrollArea::vertical()
+                .max_height(max)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    if self.sounds.is_empty() {
+                        hint(
+                            ui,
+                            "Noch keine Klänge. Füge MP3, OGG, FLAC, WAV oder M4A hinzu.",
+                        );
+                    }
+                    for name in &self.sounds {
+                        let on = now.contains(name);
+                        ui.horizontal(|ui| {
+                            let (icon, label, tone) = if on {
+                                (icons::SQUARE, "Stoppen", Tone::On)
+                            } else {
+                                (icons::PLAY, "Abspielen", Tone::Plain)
+                            };
+                            if ui.add(icon_btn(icon, label, tone)).clicked() {
+                                if on {
+                                    deck.stop(name)
+                                } else {
+                                    deck.play(&deck::folder().join(name), self.again)
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let b = icon_btn(
+                                    icons::TRASH_2,
+                                    "Aus der Sammlung löschen",
+                                    Tone::Ghost,
+                                );
+                                if ui.add(b).clicked() {
+                                    gone = Some(name.clone())
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let short =
+                                        name.rsplit_once('.').map_or(name.as_str(), |n| n.0);
+                                    ui.add(Label::new(short).truncate());
+                                });
+                            });
+                        });
+                    }
+                });
+            if let Some(name) = gone {
+                deck.stop(&name);
+                deck::remove(&name);
+                self.sounds = deck::own();
+            }
+            ui.add_space(6.);
+            let w = ui.available_width();
+            let add = btn(icons::PLUS, "Klänge hinzufügen", Tone::Primary).width(w);
+            if ui.add_enabled(self.picker.is_none(), add).clicked() {
+                let title = t("Klänge hinzufügen");
+                self.picker = Some(pick(ui.ctx().clone(), move || {
+                    let files = rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter("Audio", &deck::ENDINGS)
+                        .pick_files();
+                    let mut problem = None;
+                    for f in files.unwrap_or_default() {
+                        if let Err(e) = deck::add(&f) {
+                            problem = Some(e.to_string())
+                        }
+                    }
+                    Picked::Sounds(problem)
+                }));
+            }
+        });
+        if close {
+            self.dialog = Dialog::None
+        }
+    }
+    /// A small window above the game. Clicks go through it.
+    pub fn overlay(&mut self, ctx: &Context) {
+        if self.profile.overlay == 0 || !self.in_call() {
+            return;
+        }
+        let recent =
+            |t: Option<&Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+        let mut lines: Vec<_> = self
+            .v
+            .people
+            .iter()
+            .filter(|(id, _)| recent(self.v.speaking.get(id)))
+            .map(|(id, p)| (p.name.clone(), p.uid, recent(self.v.whispers.get(id))))
+            .collect();
+        lines.truncate(8);
+        // Without transparency this is a small dark box instead of a large one.
+        let size = vec2(240., 40. * lines.len().max(1) as f32 + 2.);
+        let screen = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(vec2(1920., 1080.));
+        let x = if self.profile.overlay == 1 {
+            16.
+        } else {
+            (screen.x - size.x - 16.).max(0.)
+        };
+        let builder = ViewportBuilder::default()
+            .with_title("Wyrmchime")
+            .with_app_id("wyrmchime")
+            .with_inner_size(size)
+            .with_position(pos2(x, 90.))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_active(false)
+            .with_always_on_top()
+            .with_visible(!lines.is_empty())
+            .with_mouse_passthrough(true);
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("overlay"), builder, |ui, _| {
+            let p = ui.painter().clone();
+            for (i, (name, uid, whisper)) in lines.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(4., 4. + 40. * i as f32), vec2(size.x - 8., 34.));
+                let fill = look().bg.gamma_multiply(0.82);
+                p.rect_filled(r, round(9), fill);
+                avatar(&p, r.left_center() + vec2(19., 0.), 11., name, *uid, true);
+                let color = if *whisper { look().gold } else { look().text };
+                let at = r.left_center() + vec2(38., 0.);
+                line(&p, at, r.width() - 66., name, bold(14.), color);
+                if *whisper {
+                    let at = r.right_center() - vec2(16., 0.);
+                    symbol(&p, at, icons::EAR, 15., look().gold);
+                }
+            }
+        });
+    }
     fn composer(&mut self, ui: &mut Ui) {
         const MAX: usize = wyrmchime::server::TEXT;
         self.sending(ui);
@@ -1077,6 +1296,7 @@ impl App {
                 };
                 self.attach_button(ui);
                 self.emoji_menu(ui);
+                self.dice_menu(ui);
                 let w = ui.available_width() - 48.;
                 let icon = if self.dm == 0 {
                     icons::MESSAGE_CIRCLE
@@ -1253,6 +1473,20 @@ impl App {
                 switch(ui, &mut self.profile.effects, "Effekte im Fenster zeigen");
                 ui.add_space(4.);
                 switch(ui, &mut self.profile.notify, "Neue Nachrichten melden");
+                ui.add_space(4.);
+                hint(ui, "Wer spricht, über dem Spiel zeigen");
+                let sides = ["Aus", "Links", "Rechts"];
+                if let Some(i) = segments(ui, &sides, Some(self.profile.overlay)) {
+                    self.profile.overlay = i
+                }
+                if self.profile.overlay != 0 {
+                    if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                        hint(ui, "Unter Wayland bleibt das Fenster nicht von allein vorn. Starte Wyrmchime dafür mit WAYLAND_DISPLAY= wyrmchime.");
+                    } else {
+                        hint(ui, "Das Spiel muss dafür im Fenster oder randlos laufen.");
+                    }
+                }
+                ui.add_space(4.);
                 ui.add_space(4.);
                 if self.v.ready
                     && ui
@@ -1838,6 +2072,18 @@ impl App {
                                 .act(Action::Gain(id, if quiet { 0. } else { 1. }))
                         }
                         ui.add_space(4.);
+                        if self.in_call() {
+                            let on = self.v.whisper == id;
+                            let (label, tone) = if on {
+                                ("Nicht mehr flüstern", Tone::On)
+                            } else {
+                                ("Flüstern", Tone::Plain)
+                            };
+                            if ui.add(btn(icons::EAR, label, tone).width(w)).clicked() {
+                                self.session.act(Action::Whisper(if on { 0 } else { id }));
+                                next = Dialog::None;
+                            }
+                        }
                         if ui
                             .add(
                                 btn(icons::MESSAGE_CIRCLE, "Private Nachricht", Tone::Primary)
@@ -1962,6 +2208,7 @@ impl App {
             Dialog::Camera => self.camera_dialog(&ctx),
             Dialog::Picture(token, size) => self.picture_dialog(&ctx, token, size),
             Dialog::Film => self.film_dialog(&ctx),
+            Dialog::Sounds => self.sounds_dialog(&ctx),
         }
         self.react_popup(&ctx);
         self.effects(&ctx);

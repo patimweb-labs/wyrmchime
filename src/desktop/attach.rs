@@ -88,6 +88,14 @@ fn host(link: &str) -> Option<&str> {
     (host.len() > 2 && !host.ends_with("www.")).then_some(host)
 }
 pub fn text(ui: &mut Ui, s: &str) {
+    if let Some(r) = wyrmchime::dice::read(s) {
+        ui.horizontal_wrapped(|ui| {
+            icon_label(ui, icons::DICES, 20., look().gold);
+            ui.label(RichText::new(r.total).font(bold(20.)).color(look().gold));
+            ui.label(format!("{}  ·  {}", r.what, r.each));
+        });
+        return;
+    }
     if react::jumbo(s) {
         ui.add(Label::new(RichText::new(s).size(34.)));
         return;

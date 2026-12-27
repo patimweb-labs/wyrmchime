@@ -40,6 +40,7 @@ fast_image_resize={version="6",optional=true}
 ort={version="=2.0.0-rc.15",default-features=false,features=["std","alternative-backend","api-28"],optional=true}
 sherpa-onnx={version="2.0.4",optional=true}
 re_mp4={version="0.6",optional=true}
+symphonia={version="0.5",default-features=false,features=["aac","flac","isomp4","mp3","ogg","pcm","vorbis","wav"],optional=true}
 symphonia-core={version="0.5",optional=true}
 symphonia-codec-aac={version="0.5",optional=true}
 image={version="0.25",default-features=false,features=["jpeg","png","gif","webp","ico"],optional=true}
@@ -59,7 +60,7 @@ tungstenite="0.29"
 default=["desktop","transcript"]
 # Speech recognition on the server; the model is loaded on first start.
 transcript=["dep:sherpa-onnx","dep:opus"]
-desktop=["dep:libc","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia-core","dep:symphonia-codec-aac"]
+desktop=["dep:libc","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
 
 # Audio, video and the person model are unusable without optimisation.
 [profile.dev.package."*"]

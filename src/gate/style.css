@@ -46,6 +46,8 @@ input:focus,textarea:focus{outline:none;border-color:var(--mint)}
 button.guest:hover{background:var(--tile)}
 .face{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-weight:600;font-size:12px;flex:none;color:#fff}
 .face.talks{box-shadow:0 0 0 2px var(--side),0 0 0 4px var(--mint)}
+.face.whispers{box-shadow:0 0 0 2px var(--side),0 0 0 4px var(--gold)}
+.roll{display:inline-flex;gap:9px;align-items:center;flex-wrap:wrap}.roll b,.roll .i{color:var(--gold);font-size:20px}
 .guest .i{font-size:14px;color:var(--dim)}
 .stage{display:flex;flex-direction:column;min-width:0;min-height:0}
 .top{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--edge);background:linear-gradient(90deg,var(--bg),#0b141a99),url(bild.webp) center 38%/cover}

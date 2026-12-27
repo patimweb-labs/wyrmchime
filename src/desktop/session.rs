@@ -9,14 +9,14 @@ use std::{
 };
 use wyrmchime::{
     audio::Source,
-    audio::{self, Devices, Engine, Settings},
+    audio::{self, deck::Deck, Devices, Engine, Settings},
     keys::Keys,
     net::{
         files::{self, Job, Token, Transfer},
         Network,
     },
     screen::Capture,
-    server::{Person, Room, CAM, CAMERA, LOBBY, MUTE, RECEIVES, SCREEN},
+    server::{Person, Room, CAM, CAMERA, LOBBY, MUTE, RECEIVES, SCREEN, WHISPER},
     video::{
         self,
         camera::Camera,
@@ -43,6 +43,8 @@ pub struct Profile {
     pub theme: String,
     /// Look for new versions now and then.
     pub updates: bool,
+    /// Who speaks, above the game: 0 off, 1 left, 2 right.
+    pub overlay: usize,
     /// Tell about messages while another window is active.
     pub notify: bool,
     /// Always the pointer of the system.
@@ -62,6 +64,7 @@ impl Default for Profile {
             lang: String::new(),
             theme: String::new(),
             updates: true,
+            overlay: 0,
             notify: true,
             plain_pointer: false,
         }
@@ -169,6 +172,9 @@ pub struct View {
     /// Number of the recording and its key, none after Escape.
     pub recorded: (u32, Option<u16>),
     pub speaking: HashMap<u8, Instant>,
+    /// Who whispers to me, and to whom I whisper (0 for nobody).
+    pub whispers: HashMap<u8, Instant>,
+    pub whisper: u8,
     pub gains: HashMap<u8, f32>,
     pub level: f32,
     pub played: f32,
@@ -309,6 +315,8 @@ pub enum Action {
     Test(bool),
     Tone,
     Gain(u8, f32),
+    /// Only this person hears me, 0 for everybody again.
+    Whisper(u8),
     Share(bool),
     Camera(bool),
     /// Own picture in the settings, visible to nobody else.
@@ -324,6 +332,7 @@ pub struct Session {
     pub pictures: Pictures,
     /// What the own camera sees, effects included.
     pub mirror: Arc<Slot>,
+    pub deck: Arc<Deck>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -342,16 +351,19 @@ impl Session {
         let pictures = viewer.pictures.clone();
         let mirror = Arc::new(Slot::default());
         let slot = mirror.clone();
+        let deck = Arc::<Deck>::default();
+        let sounds = deck.clone();
         std::thread::Builder::new()
             .name("voice".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || worker(rx, output, profile, viewer, slot))
+            .spawn(move || worker(rx, output, profile, viewer, slot, sounds))
             .unwrap();
         Self {
             tx,
             view,
             pictures,
             mirror,
+            deck,
         }
     }
     pub fn act(&self, a: Action) {
@@ -390,6 +402,7 @@ struct Call {
     sequence: u16,
     requested: bool,
     back: Option<Back>,
+    deck: Arc<Deck>,
     tell: bool,
     told: Option<Instant>,
 }
@@ -565,7 +578,10 @@ impl Call {
     }
     /// Keeps room and chat on the screen and tries again on its own.
     fn lose(&mut self) {
-        let muted = self.v.muted;
+        // Without the person, a whisper would reach everybody.
+        let muted = self.v.muted || self.v.whisper != 0;
+        self.v.whisper = 0;
+        self.deck.clear();
         self.offered = None;
         self.v.upload = None;
         self.stop_camera();
@@ -604,7 +620,17 @@ impl Call {
             ));
         }
     }
+    /// The voice must not suddenly reach everybody.
+    fn end_whisper(&mut self) {
+        if self.v.whisper != 0 {
+            self.v.whisper = 0;
+            self.v.muted = true;
+            self.held = false;
+            self.state();
+        }
+    }
     fn disconnect(&mut self) {
+        self.deck.clear();
         self.back = None;
         self.files.clear();
         self.offered = None;
@@ -631,7 +657,8 @@ impl Call {
             .ok_or_else(|| anyhow::anyhow!("Kein Audio-System"))
             .and_then(|s| Engine::new(s, self.profile.settings.clone()))
         {
-            Ok(e) => {
+            Ok(mut e) => {
+                e.deck = self.deck.clone();
                 self.v.audio_error.clear();
                 self.engine = Some(e);
             }
@@ -798,6 +825,13 @@ impl Call {
                     e.gains.insert(id, g);
                 }
             }
+            Whisper(to) => {
+                if to == 0 {
+                    self.v.whisper = 0
+                } else if to != self.v.me && self.v.people.contains_key(&to) {
+                    self.v.whisper = to;
+                }
+            }
             Share(b) => {
                 self.requested = b;
                 if !b {
@@ -857,7 +891,9 @@ impl Call {
             (Kind::Room, Some(r)) => format!("{} · {}", m.name, r.name),
             _ => m.name.clone(),
         };
-        let text = m.file.as_ref().map_or(&m.text, |f| &f.name);
+        let roll = wyrmchime::dice::read(&m.text).map(|r| format!("{} = {}", r.what, r.total));
+        let text = m.file.as_ref().map(|f| &f.name).or(roll.as_ref());
+        let text = text.unwrap_or(&m.text);
         let mut short: String = text.chars().take(180).collect();
         if short.len() < text.len() {
             short.push('…')
@@ -900,7 +936,13 @@ impl Call {
                 self.send([&[3, self.v.room][..], name].concat())
             }
             1 => self.action(Action::HangUp, sys),
-            2 if d.len() >= 5 && self.v.room == d[1] && self.v.people.contains_key(&d[0]) => {
+            2 if d.len() >= 5
+                && self.v.room == d[1] & !WHISPER
+                && self.v.people.contains_key(&d[0]) =>
+            {
+                if d[1] & WHISPER != 0 {
+                    self.v.whispers.insert(d[0], Instant::now());
+                }
                 self.v.speaking.insert(d[0], Instant::now());
                 if let Some(e) = &mut self.engine {
                     let _ = e.receive(d[0], u16::from_be_bytes([d[2], d[3]]), &d[4..]);
@@ -928,6 +970,9 @@ impl Call {
                     self.receive();
                 }
                 if d[0] == self.v.me && self.v.room != d[1] {
+                    self.end_whisper();
+                    self.deck.clear();
+                    self.v.whispers.clear();
                     self.v.room = d[1];
                     self.v.people.clear();
                     self.v.speaking.clear();
@@ -1033,6 +1078,12 @@ impl Call {
             }
             30 if d.len() == 1 => self.v.giphy = d[0] & 1 != 0,
             5 if !d.is_empty() => {
+                if self.v.whisper == d[0] {
+                    self.end_whisper();
+                    let text = "Die Person ist weg. Dein Mikrofon ist aus.";
+                    self.v.post(Kind::System, 0, text.into());
+                }
+                self.v.whispers.remove(&d[0]);
                 self.v.people.remove(&d[0]);
                 self.viewer.forget((d[0], CAM));
                 self.v.gains.remove(&d[0]);
@@ -1219,7 +1270,8 @@ impl Call {
                 && !self.v.deaf
                 && !self.v.away
                 && (!e.settings.ptt || self.v.talking);
-            let result = e.step(sys, !self.v.deaf, talk, self.v.testing);
+            let play = self.v.ready && self.v.room != LOBBY && permitted;
+            let result = e.step(sys, !self.v.deaf, talk, self.v.testing, play);
             self.v.level = e.level;
             self.v.played = e.played;
             self.v.rate = e.rate;
@@ -1229,7 +1281,10 @@ impl Call {
             match result {
                 Ok(packets) => {
                     for payload in packets {
-                        let mut msg = vec![2, self.v.room];
+                        let mut msg = match self.v.whisper {
+                            0 => vec![2, self.v.room],
+                            to => vec![2, self.v.room | WHISPER, to],
+                        };
                         msg.extend(self.sequence.to_be_bytes());
                         msg.extend(payload);
                         self.sequence = self.sequence.wrapping_add(1);
@@ -1272,6 +1327,7 @@ fn worker(
     profile: Profile,
     viewer: Viewer,
     face: Arc<Slot>,
+    deck: Arc<Deck>,
 ) {
     // SDL would otherwise swallow SIGTERM and Ctrl+C.
     sdl2::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
@@ -1308,6 +1364,7 @@ fn worker(
         sequence: 0,
         requested: false,
         back: None,
+        deck,
         tell: false,
         told: None,
     };

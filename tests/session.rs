@@ -272,6 +272,46 @@ fn only_the_sharer_can_end_a_share() {
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]
+fn whispers_reach_one_person_and_the_server_rolls_the_dice() {
+    let (s, path) = temporary("whisper");
+    let mut a = s.connect("a");
+    let from = a.get(3, "Mira")[0];
+    let mut b = s.connect("b");
+    let to = b.get(3, "Mira")[0];
+    let mut c = s.connect("c");
+    c.get(3, "Mira");
+    for p in [&mut a, &mut b, &mut c] {
+        p.send(3, b"\x01Mira");
+    }
+    // Everybody is in the room as soon as everybody hears this.
+    thread::sleep(Duration::from_millis(300));
+    let voice = [&[1 | 128, to, 0, 1][..], b"psst"].concat();
+    for _ in 0..5 {
+        a.send(2, &voice);
+    }
+    let got = b.get(2, "psst");
+    assert_eq!(got[..2], [from, 1 | 128]);
+    c.absent(2);
+    // Nobody can whisper to a place that does not exist.
+    a.send(2, &[&[1 | 128, 255, 0, 2][..], b"psst"].concat());
+    a.send(2, &[1 | 128, to]);
+
+    a.send(4, b"/w 2w6+3");
+    let got = c.get(4, "2w6 + 3");
+    let start = got.windows(4).position(|w| w == b"\x022w6").unwrap();
+    let text = std::str::from_utf8(&got[start..]).unwrap();
+    let roll = wyrmchime::dice::read(text).unwrap();
+    assert!((5..=15).contains(&roll.total.parse::<i32>().unwrap()));
+    a.send(4, b"/w 2w");
+    a.get(8, "So geht ein Wurf");
+    // A forged result is refused, because the sign cannot be sent.
+    a.send(4, "\u{2}1w20\u{2}20\u{2}20".as_bytes());
+    a.send(4, b"danach");
+    assert!(c.get(4, "").ends_with(b"danach"));
+    drop((a, b, c, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+#[test]
 fn misleading_names_are_refused_and_nobody_joins_twice() {
     let (s, path) = temporary("names");
     let mut a = s.connect("a");

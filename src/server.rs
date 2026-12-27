@@ -199,6 +199,8 @@ struct Hub {
 }
 /// Lines and state changes from the transcript thread come in like messages.
 const SCRIBE: u8 = 200;
+/// Added to the room of a voice packet that is meant for one person.
+pub const WHISPER: u8 = 128;
 /// A finished backup, or none, for the person in this slot.
 const BACKUP: u8 = 203;
 pub fn run(addr: &str, file: &str) -> Result<()> {
@@ -514,6 +516,17 @@ impl Hub {
             reactions: vec![],
         });
         self.number.to_be_bytes()
+    }
+    /// The text itself, or what the dice say if it asks for them.
+    fn rolled(&self, id: usize, text: &str) -> Option<String> {
+        match crate::dice::roll(text) {
+            None => Some(text.to_owned()),
+            Some(Ok(result)) => Some(result),
+            Some(Err(())) => {
+                self.notice(id, "So geht ein Wurf: /w 2w20+5");
+                None
+            }
+        }
     }
     fn expire(&mut self) {
         self.expired = Instant::now();
@@ -898,15 +911,24 @@ impl Hub {
         let room = p.room;
         let acl = p.person.rights;
         if kind == 2 {
+            // With the high bit, only one person in the room hears it.
+            let whisper = d.first().is_some_and(|r| r & WHISPER != 0);
             if matches!(room, 0 | LOBBY)
                 || acl & MUTE != 0
-                || !(4..=404).contains(&d.len())
-                || d[0] != room
+                || !(4..=405).contains(&d.len())
+                || d[0] & !WHISPER != room
                 || p.voices >= 75
             {
                 return;
             }
             p.voices += 1;
+            if whisper {
+                let to = d[1] as usize;
+                if to != id && self.peers.get(to).is_some_and(|t| t.room == room) {
+                    self.send(to, [&[2, id as u8, d[0]][..], &d[2..]].concat())
+                }
+                return;
+            }
             self.write_down(id, room, &d[1..]);
             let mut data = vec![2, id as u8];
             data.extend(d);
@@ -960,12 +982,14 @@ impl Hub {
                     self.notice(id, "Bitte Admin-Code über Rechte einlösen.");
                     return;
                 }
-                let text = s.to_owned();
+                let Some(text) = self.rolled(id, s) else {
+                    return;
+                };
                 let number = self.remember(room, self.peers[id].person.uid, 0);
                 self.preview(id, number, &text);
                 let mut m = vec![4, id as u8];
                 m.extend(number);
-                m.extend(d);
+                m.extend(text.as_bytes());
                 for (j, t) in self.peers.iter().enumerate() {
                     if t.room == room {
                         self.send(j, m.clone())
@@ -1022,13 +1046,15 @@ impl Hub {
                 if to == 0 || to >= 65 || self.peers[to].room != room {
                     return;
                 }
-                let text = text.to_owned();
+                let Some(text) = self.rolled(id, text) else {
+                    return;
+                };
                 let (from, uid) = (self.peers[id].person.uid, self.peers[to].person.uid);
                 let number = self.remember(room, from, uid);
                 self.preview(id, number, &text);
                 let mut m = vec![15, id as u8, to as u8];
                 m.extend(number);
-                m.extend(&d[1..]);
+                m.extend(text.as_bytes());
                 self.send(to, m.clone());
                 if to != id {
                     self.send(id, m)
