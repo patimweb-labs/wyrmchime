@@ -23,8 +23,11 @@ impl Drop for Server {
 }
 impl Server {
     fn start(path: PathBuf) -> Self {
+        Self::start_at(path, "127.0.0.1:0")
+    }
+    fn start_at(path: PathBuf, listen: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_wyrmchime"))
-            .args(["server", "127.0.0.1:0"])
+            .args(["server", listen])
             .arg(path.join("test.wc"))
             .env("WYRMCHIME_RATSRANG", "1")
             .env("WYRMCHIME_DATEI_MB", "1")
@@ -309,6 +312,25 @@ fn whispers_reach_one_person_and_the_server_rolls_the_dice() {
     a.send(4, b"danach");
     assert!(c.get(4, "").ends_with(b"danach"));
     drop((a, b, c, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+#[test]
+fn both_kinds_of_addresses_reach_the_server() {
+    if std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("no IPv6 here");
+        return;
+    }
+    let (first, path) = temporary("six");
+    drop(first);
+    let mut s = Server::start_at(path.clone(), "[::]:0");
+    let port = s.addr.rsplit_once(':').unwrap().1.to_owned();
+    for (i, host) in ["[::1]", "127.0.0.1", "localhost"].iter().enumerate() {
+        s.addr = format!("{host}:{port}");
+        s.connect(&format!("k{i}")).get(3, "Mira");
+        // The page is there as well.
+        std::net::TcpStream::connect(&s.addr).unwrap();
+    }
+    drop(s);
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]

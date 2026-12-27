@@ -24,4 +24,4 @@ COPY --from=build /app/target/release/wyrmchime /usr/local/bin/wyrmchime
 RUN mkdir /data && chown 10001:10001 /data && chmod 700 /data
 USER 10001:10001
 EXPOSE 7443/udp 7443/tcp
-ENTRYPOINT ["/usr/local/bin/wyrmchime","server","0.0.0.0:7443","/data/einladung.wc"]
+ENTRYPOINT ["/usr/local/bin/wyrmchime","server","[::]:7443","/data/einladung.wc"]

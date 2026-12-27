@@ -6075,6 +6075,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+ "socket2",
  "subtle",
  "symphonia",
  "symphonia-codec-aac",

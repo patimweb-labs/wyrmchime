@@ -52,7 +52,7 @@ docker compose cp wyrmchime:/data/einladung.wc .
 Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflows/deploy.yml` den Server auf den eigenen Rechner nach `/opt/docker_files/wyrmchime_data`. Die `.env` dort bleibt unverändert.
 
 1. Beim ersten Start entstehen die Einladung `einladung.wc`, der private Schlüssel `einladung.wc.key` und die Datenbank `einladung.wc.sqlite3`. Nur die Einladung wird verteilt, und zwar über einen vertraulichen Kanal.
-2. UDP 7443 zum Server weiterleiten. TCP 7443 ist der Web-Client, siehe unten.
+2. UDP 7443 zum Server weiterleiten. TCP 7443 ist der Web-Client, siehe unten. Der Server hört auf IPv6 und IPv4. Hat die Domain beide Einträge (AAAA und A), nimmt die App den schnelleren Weg.
 3. Im Protokoll steht `WYRMCHIME_ADMIN_CODE=WC-…`. Im Client über das Schild-Symbol unter **Einmalcode** einlösen. Danach bist du Inhaber und der Code ist verbraucht.
 
 | Variable | Wirkung |

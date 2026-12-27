@@ -2,15 +2,17 @@ pub mod files;
 pub mod identity;
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, TransportConfig};
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use socket2::{Domain, Socket, Type};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
-    net::IpAddr,
+    io::{ErrorKind, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -358,6 +360,52 @@ pub(crate) fn save(path: &str, bytes: &[u8]) -> Result<()> {
         .write_all(bytes)?;
     Ok(())
 }
+/// A socket for this address. `[::]` also takes IPv4, or nothing but IPv4
+/// where IPv6 is switched off.
+pub(crate) fn socket(addr: SocketAddr, tcp: bool) -> std::io::Result<Socket> {
+    let open = |addr: SocketAddr| -> std::io::Result<Socket> {
+        let kind = if tcp { Type::STREAM } else { Type::DGRAM };
+        let s = Socket::new(Domain::for_address(addr), kind, None)?;
+        if addr.is_ipv6() {
+            s.set_only_v6(false)?;
+        }
+        // Windows would let another program take the port over.
+        #[cfg(unix)]
+        if tcp {
+            s.set_reuse_address(true)?;
+        }
+        s.set_nonblocking(true)?;
+        s.bind(&addr.into())?;
+        if tcp {
+            s.listen(256)?;
+        }
+        Ok(s)
+    };
+    match open(addr) {
+        Err(e) if addr.ip() == Ipv6Addr::UNSPECIFIED && e.kind() != ErrorKind::AddrInUse => {
+            open((Ipv4Addr::UNSPECIFIED, addr.port()).into())
+        }
+        r => r,
+    }
+}
+/// Whoever has one IPv6 address usually has the whole /64 around it.
+fn origin(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v) => Ipv6Addr::from_bits(v.to_bits() >> 64 << 64).into(),
+        v4 => v4,
+    }
+}
+/// IPv6 and IPv4 by turns, the order of the system otherwise.
+fn by_turns(all: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let (six, four): (Vec<_>, Vec<_>) = all.partition(|a| a.is_ipv6());
+    let n = six.len().max(four.len());
+    (0..n)
+        .flat_map(|i| [six.get(i), four.get(i)])
+        .flatten()
+        .copied()
+        .take(6)
+        .collect()
+}
 /// Counts unfinished handshakes per source address.
 pub(crate) struct Pending {
     counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -365,6 +413,7 @@ pub(crate) struct Pending {
 }
 impl Pending {
     pub(crate) fn enter(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+        let ip = origin(ip);
         let mut map = counts.lock().unwrap();
         if map.values().sum::<usize>() >= PENDING
             || map.get(&ip).is_some_and(|n| *n >= PENDING_PER_IP)
@@ -427,7 +476,12 @@ async fn run(
             initial(),
         )?));
         cfg.transport_config(tuning(true));
-        let ep = Endpoint::server(cfg, addr.parse()?)?;
+        let ep = Endpoint::new(
+            Default::default(),
+            Some(cfg),
+            socket(addr.parse()?, false)?.into(),
+            Arc::new(quinn::TokioRuntime),
+        )?;
         identity::init(&file)?;
         files::init(&file)?;
         let here = ep.local_addr()?;
@@ -472,34 +526,67 @@ async fn run(
             initial(),
         )?));
         cfg.transport_config(tuning(false));
-        let remote = tokio::net::lookup_host(&addr)
+        let found = tokio::net::lookup_host(&addr)
             .await
-            .with_context(|| format!("Adresse nicht gefunden: {addr}"))?
-            .find(|a| a.is_ipv4())
-            .context("Der Server hat keine IPv4-Adresse.")?;
-        let mut ep = Endpoint::client("0.0.0.0:0".parse()?)?;
-        ep.set_default_client_config(cfg);
-        let c = timeout(
-            Duration::from_secs(6),
-            ep.connect(remote, "wyrmchime.local")?,
-        )
-        .await
-        .context("Server nicht erreichbar. Adresse und UDP-Port prüfen.")?
-        .map_err(|e| match e {
-            // TLS alert 120: no common application protocol.
-            quinn::ConnectionError::ConnectionClosed(ref e)
-                if e.error_code == quinn::TransportErrorCode::crypto(120) =>
-            {
-                anyhow::anyhow!("Server und App haben verschiedene Versionen. Bitte aktualisieren.")
+            .with_context(|| format!("Adresse nicht gefunden: {addr}"))?;
+        // All addresses take part, each one a little later. The first
+        // connection wins, so a broken IPv6 costs nothing but a moment.
+        let mut tries: FuturesUnordered<_> = by_turns(found)
+            .into_iter()
+            .enumerate()
+            .map(|(i, remote)| {
+                let cfg = cfg.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(250) * i as u32).await;
+                    let any: IpAddr = match remote {
+                        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+                        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+                    };
+                    let mut ep = Endpoint::client((any, 0).into()).ok()?;
+                    ep.set_default_client_config(cfg);
+                    let c = ep.connect(remote, "wyrmchime.local").ok()?.await;
+                    Some(c.map(|c| (ep, c)))
+                }
+            })
+            .collect();
+        let race = async {
+            let mut told = None;
+            while let Some(r) = tries.next().await {
+                match r {
+                    Some(Ok(c)) => return Some(Ok(c)),
+                    // What the server says counts more than silence.
+                    Some(Err(e)) if told.is_none() || e != quinn::ConnectionError::TimedOut => {
+                        told = Some(Err(e))
+                    }
+                    _ => (),
+                }
             }
-            quinn::ConnectionError::TransportError(_) => {
-                anyhow::anyhow!("Die Einladung passt nicht zu diesem Server.")
-            }
-            quinn::ConnectionError::TimedOut => {
-                anyhow::anyhow!("Server nicht erreichbar. Adresse und UDP-Port prüfen.")
-            }
-            _ => anyhow::anyhow!("Der Server nimmt keine Verbindung an."),
-        })?;
+            told
+        };
+        let done = timeout(Duration::from_secs(6), race).await;
+        drop(tries);
+        // The endpoint has to live as long as the connection.
+        let (_ep, c) = done
+            .ok()
+            .flatten()
+            .context("Server nicht erreichbar. Adresse und UDP-Port prüfen.")?
+            .map_err(|e| match e {
+                // TLS alert 120: no common application protocol.
+                quinn::ConnectionError::ConnectionClosed(ref e)
+                    if e.error_code == quinn::TransportErrorCode::crypto(120) =>
+                {
+                    anyhow::anyhow!(
+                        "Server und App haben verschiedene Versionen. Bitte aktualisieren."
+                    )
+                }
+                quinn::ConnectionError::TransportError(_) => {
+                    anyhow::anyhow!("Die Einladung passt nicht zu diesem Server.")
+                }
+                quinn::ConnectionError::TimedOut => {
+                    anyhow::anyhow!("Server nicht erreichbar. Adresse und UDP-Port prüfen.")
+                }
+                _ => anyhow::anyhow!("Der Server nimmt keine Verbindung an."),
+            })?;
         let result = session(c.clone(), events, None, invite[..32].to_vec(), pool, key).await;
         // The end of a stream can overtake the reason for closing.
         let _ = timeout(Duration::from_millis(500), c.closed()).await;
@@ -827,4 +914,14 @@ fn only_accidents_are_tried_again() {
     ] {
         assert!(passing(reason), "{reason}");
     }
+}
+#[test]
+fn addresses_take_turns_and_networks_count_as_one() {
+    let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let all = [a("1.1.1.1:1"), a("2.2.2.2:1"), a("[2001:db8::1]:1")];
+    let turns = by_turns(all.into_iter());
+    assert_eq!(turns, [all[2], all[0], all[1]]);
+    let o = |s: &str| origin(s.parse().unwrap()).to_string();
+    assert_eq!(o("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+    assert_eq!(o("::ffff:10.0.0.7"), "10.0.0.7");
 }

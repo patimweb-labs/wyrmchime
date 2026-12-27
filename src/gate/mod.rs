@@ -49,7 +49,8 @@ fn page(kind: &'static str, data: &'static [u8]) -> Response {
     r
 }
 pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool: Links) {
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let listener = crate::net::socket(addr, true).map(std::net::TcpListener::from);
+    let listener = match listener.and_then(tokio::net::TcpListener::from_std) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("Wyrmchime · Web aus: {e}");
