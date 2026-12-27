@@ -43,6 +43,8 @@ pub struct Profile {
     pub theme: String,
     /// Look for new versions now and then.
     pub updates: bool,
+    /// Tell about messages while another window is active.
+    pub notify: bool,
     /// Always the pointer of the system.
     pub plain_pointer: bool,
 }
@@ -60,6 +62,7 @@ impl Default for Profile {
             lang: String::new(),
             theme: String::new(),
             updates: true,
+            notify: true,
             plain_pointer: false,
         }
     }
@@ -84,6 +87,8 @@ impl Profile {
         Ok(())
     }
 }
+/// How long to try again after the connection broke.
+const PATIENCE: Duration = Duration::from_secs(600);
 /// Who a line comes from. Never derived from the freely chosen name.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -104,6 +109,12 @@ pub struct Message {
     pub id: u32,
     pub card: Option<Card>,
     pub reactions: Vec<(String, Vec<i64>)>,
+}
+impl Message {
+    /// Empty for today.
+    pub fn day(&self) -> &str {
+        self.time.split_once(' ').map_or("", |t| t.0)
+    }
 }
 /// A file someone sent. It stays on the server for a day.
 #[derive(Clone)]
@@ -138,6 +149,8 @@ pub struct Line {
 pub struct View {
     pub ready: bool,
     pub connecting: bool,
+    /// The connection broke and is being made again.
+    pub lost: bool,
     pub error: String,
     pub audio_error: String,
     pub devices: Devices,
@@ -210,6 +223,38 @@ impl View {
             reactions: vec![],
         });
     }
+    /// What was written before, or while the connection was lost.
+    fn history(&mut self, all: Vec<wyrmchime::net::identity::Written>) {
+        let newest = self.chat.iter().map(|m| m.id).max().unwrap_or(0);
+        let today = jiff::Zoned::now().date();
+        for (id, uid, name, at, text) in all {
+            if id <= newest {
+                continue;
+            }
+            let at = jiff::Timestamp::from_second(at)
+                .unwrap_or_default()
+                .to_zoned(jiff::tz::TimeZone::system());
+            let form = if at.date() == today {
+                "%H:%M"
+            } else {
+                "%d.%m. %H:%M"
+            };
+            if self.chat.len() >= 160 {
+                self.chat.pop_front();
+            }
+            self.chat.push_back(Message {
+                kind: Kind::Room,
+                uid,
+                name,
+                text,
+                time: at.strftime(form).to_string(),
+                file: None,
+                id,
+                card: None,
+                reactions: vec![],
+            });
+        }
+    }
     fn number(&mut self, n: &[u8]) {
         if let (Some(m), Ok(n)) = (self.chat.back_mut(), n.try_into()) {
             m.id = u32::from_be_bytes(n)
@@ -246,6 +291,8 @@ pub enum Action {
     Deaf,
     Away,
     Hold(bool),
+    /// Whether to tell about new messages: not while the window is active.
+    Tell(bool),
     /// Wait for the next key. 0 stops waiting.
     Record(u32),
     Apply(Settings),
@@ -333,6 +380,16 @@ struct Call {
     recording: u32,
     sequence: u16,
     requested: bool,
+    back: Option<Back>,
+    tell: bool,
+    told: Option<Instant>,
+}
+/// The way back after the connection broke.
+struct Back {
+    since: Instant,
+    next: Instant,
+    tries: u32,
+    muted: bool,
 }
 impl Call {
     fn send(&self, d: Vec<u8>) {
@@ -497,7 +554,49 @@ impl Call {
         self.send(m);
         self.offered = Some((path, name, size, Instant::now()));
     }
+    /// Keeps room and chat on the screen and tries again on its own.
+    fn lose(&mut self) {
+        let muted = self.v.muted;
+        self.offered = None;
+        self.v.upload = None;
+        self.stop_camera();
+        self.send_screen = None;
+        self.viewer.clear();
+        self.cap = None;
+        self.net = None;
+        self.engine = None;
+        self.held = false;
+        self.requested = false;
+        self.v.lost = true;
+        self.v.me = 0;
+        self.v.people.clear();
+        self.v.speaking.clear();
+        self.v.source = 0;
+        self.v.watching = false;
+        self.v.level = 0.;
+        self.v.testing = false;
+        let now = Instant::now();
+        let back = self.back.get_or_insert(Back {
+            since: now,
+            next: now,
+            tries: 0,
+            muted,
+        });
+        let wait = [1, 2, 4, 8, 15][back.tries.min(4) as usize];
+        back.tries += 1;
+        back.next = now + Duration::from_secs(wait);
+    }
+    fn come_back(&mut self) {
+        if self.net.is_none() && self.back.as_ref().is_some_and(|b| Instant::now() >= b.next) {
+            self.net = Some(Network::start(
+                self.profile.server.clone(),
+                self.profile.file.clone(),
+                false,
+            ));
+        }
+    }
     fn disconnect(&mut self) {
+        self.back = None;
         self.files.clear();
         self.offered = None;
         self.stop_camera();
@@ -641,6 +740,7 @@ impl Call {
                 self.state()
             }
             Hold(b) => self.held = b,
+            Tell(b) => self.tell = b,
             Record(n) => {
                 self.recording = n;
                 if n != 0 {
@@ -730,10 +830,53 @@ impl Call {
             Stop => (),
         }
     }
+    /// Shows the newest message on the desktop.
+    fn tell(&mut self) {
+        let Some(m) = self.v.chat.back() else { return };
+        let own = self.v.people.get(&self.v.me).map(|p| p.uid);
+        if !self.tell || m.kind == Kind::PrivateTo || Some(m.uid) == own {
+            return;
+        }
+        // One at a time is enough in a lively room. Private ones always count.
+        let wait = Duration::from_secs(4);
+        if m.kind == Kind::Room && self.told.is_some_and(|t| t.elapsed() < wait) {
+            return;
+        }
+        self.told = Some(Instant::now());
+        let room = self.v.rooms.get(&self.v.room);
+        let title = match (m.kind, room) {
+            (Kind::Room, Some(r)) => format!("{} · {}", m.name, r.name),
+            _ => m.name.clone(),
+        };
+        let text = m.file.as_ref().map_or(&m.text, |f| &f.name);
+        let mut short: String = text.chars().take(180).collect();
+        if short.len() < text.len() {
+            short.push('…')
+        }
+        notify(title, short)
+    }
     fn handle(&mut self, msg: Vec<u8>, sys: Option<&sdl2::AudioSubsystem>) {
+        let kind = msg[1];
+        let before = self.v.chat.back().map(|m| m.id);
+        self.take(msg, sys);
+        let new = before != self.v.chat.back().map(|m| m.id);
+        if matches!(kind, 4 | 15 | 25) && new {
+            self.tell()
+        }
+    }
+    fn take(&mut self, msg: Vec<u8>, sys: Option<&sdl2::AudioSubsystem>) {
         let d = &msg[2..];
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
         match msg[1] {
+            0 if (self.v.ready || self.back.is_some())
+                && wyrmchime::net::passing(&text(d))
+                && self
+                    .back
+                    .as_ref()
+                    .is_none_or(|b| b.since.elapsed() < PATIENCE) =>
+            {
+                self.lose()
+            }
             0 => {
                 self.disconnect();
                 self.v.error = if d.is_empty() {
@@ -741,6 +884,11 @@ impl Call {
                 } else {
                     text(d)
                 };
+            }
+            // Straight back to where it broke off.
+            1 if self.back.is_some() => {
+                let name = self.profile.name.as_bytes();
+                self.send([&[3, self.v.room][..], name].concat())
             }
             1 => self.action(Action::HangUp, sys),
             2 if d.len() >= 5 && self.v.room == d[1] && self.v.people.contains_key(&d[0]) => {
@@ -757,6 +905,16 @@ impl Call {
                     self.v.me = d[0];
                     self.v.ready = true;
                     self.v.connecting = false;
+                    self.v.lost = false;
+                    if let Some(back) = self.back.take() {
+                        if self.v.room == d[1] && d[1] != LOBBY {
+                            self.v.muted = back.muted;
+                            self.open_audio(sys);
+                            if let Some(e) = &mut self.engine {
+                                e.gains = self.v.gains.clone()
+                            }
+                        }
+                    }
                     self.state();
                     self.receive();
                 }
@@ -832,6 +990,11 @@ impl Call {
                 }
             }
             29 => self.v.gifs = serde_json::from_slice(d).ok(),
+            32 => {
+                if let Ok(all) = serde_json::from_slice(d) {
+                    self.v.history(all)
+                }
+            }
             30 if d.len() == 1 => self.v.giphy = d[0] & 1 != 0,
             5 if !d.is_empty() => {
                 self.v.people.remove(&d[0]);
@@ -842,7 +1005,14 @@ impl Call {
                     e.forget(d[0]);
                 }
             }
-            8 => self.v.post(Kind::System, 0, text(d)),
+            8 => {
+                self.v.post(Kind::System, 0, text(d));
+                if self.back.is_some() && self.v.me == 0 && self.v.room != LOBBY {
+                    // The old room is gone or closed.
+                    self.v.room = 0;
+                    self.action(Action::HangUp, sys)
+                }
+            }
             10 => {
                 self.v.muted = true;
                 self.held = false;
@@ -983,6 +1153,7 @@ impl Call {
         }
     }
     fn tick(&mut self, sys: Option<&sdl2::AudioSubsystem>) {
+        self.come_back();
         for _ in 0..96 {
             let Some(m) = self.net.as_mut().and_then(Network::poll) else {
                 break;
@@ -1040,6 +1211,25 @@ impl Call {
         }
     }
 }
+fn notify(title: String, text: String) {
+    // Linux desktops read this as HTML.
+    let text = if cfg!(target_os = "linux") {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    } else {
+        text
+    };
+    // The desktop may take its time to answer.
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("Wyrmchime")
+            .icon("wyrmchime")
+            .summary(&title)
+            .body(&text)
+            .show();
+    });
+}
 fn worker(
     rx: Receiver<Action>,
     output: Arc<Mutex<View>>,
@@ -1081,6 +1271,9 @@ fn worker(
         recording: 0,
         sequence: 0,
         requested: false,
+        back: None,
+        tell: false,
+        told: None,
     };
     call.action(Action::Refresh, sys.as_ref());
     call.v.everywhere = call.keys.global();

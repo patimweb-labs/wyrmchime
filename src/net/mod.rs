@@ -49,6 +49,16 @@ fn explain(code: u64) -> Option<&'static str> {
         _ => return None,
     })
 }
+/// Whether trying again may help. Someone who was removed stays out, and two
+/// windows must not take turns replacing each other.
+pub fn passing(reason: &str) -> bool {
+    let decided = [KICKED, BANNED, REPLACED, REFUSED, BAD_NAME, NO_ACCESS]
+        .iter()
+        .filter_map(|c| explain(*c as u64))
+        .any(|r| r == reason);
+    let settled = ["verschiedene Versionen", "Einladung", "Schlüssel"];
+    !decided && !settled.iter().any(|s| reason.contains(s))
+}
 fn close_reason(c: &Connection) -> Option<&'static str> {
     use quinn::ConnectionError::*;
     match c.close_reason()? {
@@ -739,4 +749,24 @@ fn handshake_uses_hybrid_group_and_aes256() -> Result<()> {
     );
     assert_eq!(provider().kx_groups.len(), 1);
     Ok(())
+}
+#[test]
+fn only_accidents_are_tried_again() {
+    for code in [KICKED, BANNED, REPLACED, REFUSED, NO_ACCESS, BAD_NAME] {
+        assert!(!passing(explain(code.into()).unwrap()));
+    }
+    for reason in [
+        "Server und App haben verschiedene Versionen. Bitte aktualisieren.",
+        "Die Einladung passt nicht zu diesem Server.",
+    ] {
+        assert!(!passing(reason), "{reason}");
+    }
+    for reason in [
+        "",
+        "Zeitüberschreitung. Der Server antwortet nicht mehr.",
+        "Server nicht erreichbar. Adresse und UDP-Port prüfen.",
+        "Der Server nimmt keine Verbindung an.",
+    ] {
+        assert!(passing(reason), "{reason}");
+    }
 }

@@ -658,3 +658,56 @@ fn transcript_names_only_who_agreed() {
     drop((a, b, s));
     let _ = std::fs::remove_dir_all(path);
 }
+#[test]
+fn a_room_remembers_what_was_written() {
+    let (s, path) = temporary("history");
+    let mut a = s.connect("a");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    let mut b = s.connect("b");
+    let slot = b.get(3, "Mira")[0];
+    a.send(4, "Gruß <an> alle".as_bytes());
+    let number = b.get(4, "alle")[1..5].to_vec();
+    a.send(15, &[&[slot][..], b"geheim"].concat());
+    b.get(15, "geheim");
+    b.send(27, &[&number[..], "👍".as_bytes()].concat());
+    a.get(27, "👍");
+    // Whoever comes later sees the room's messages, but nothing private.
+    let mut c = s.connect("c");
+    let seen = String::from_utf8(c.get(32, "alle")).unwrap();
+    assert!(!seen.contains("geheim"), "{seen}");
+    c.get(27, "👍");
+    // Other rooms have their own history.
+    c.send(3, b"\x02Mira");
+    c.absent(32);
+    // Long histories are cut to what fits, the newest stay.
+    let long = "x".repeat(1900);
+    for i in 0..24 {
+        a.send(4, format!("{i:02} {long}").as_bytes());
+        b.get(4, &format!("{i:02} x"));
+        thread::sleep(Duration::from_millis(75));
+    }
+    drop((a, b, c, s));
+    // It outlives a restart, and numbers go on.
+    let s = Server::start(path.clone());
+    let mut a = s.connect("a");
+    let all: Vec<(u32, i64, String, i64, String)> =
+        serde_json::from_slice(&a.get(32, "23 x")).unwrap();
+    assert!(all.len() > 10 && all.len() < 24);
+    assert!(all.windows(2).all(|m| m[0].0 < m[1].0));
+    a.send(4, b"danach");
+    let next = u32::from_be_bytes(a.get(4, "danach")[1..5].try_into().unwrap());
+    assert!(next > all.last().unwrap().0);
+    // A deleted room takes its history along.
+    a.send(18, &[1]);
+    a.get(8, "gelöscht");
+    a.send(17, b"\x00Taverne");
+    a.get(13, "Taverne");
+    thread::sleep(Duration::from_millis(200));
+    a.send(3, b"\x01Mira");
+    while a.get(3, "Mira")[1] != 1 {}
+    a.absent(32);
+    drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+}

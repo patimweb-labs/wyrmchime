@@ -142,6 +142,15 @@ struct Said {
     reactions: Vec<(String, Vec<i64>)>,
 }
 const REMEMBERED: usize = 400;
+/// Messages somebody gets to see on entering a room, and their size.
+const HISTORY: usize = 100;
+const HISTORY_SIZE: usize = 30_000;
+const DAY: i64 = 24 * 3600;
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_secs() as i64)
+}
 /// Different emoji on one message.
 const REACTIONS: usize = 12;
 /// Effects for the whole window: confetti, fireworks, hearts, sparkles,
@@ -166,6 +175,9 @@ struct Hub {
     web: Web,
     said: VecDeque<Said>,
     number: u32,
+    /// Days that room messages are kept, 0 for not at all.
+    keep: i64,
+    expired: Instant,
     rooms: BTreeMap<u8, Room>,
     peers: [Peer; 65],
     net: Network,
@@ -211,6 +223,11 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
             },
         )])
         .collect();
+    let keep = match std::env::var("WYRMCHIME_VERLAUF") {
+        Ok(days) => days.parse()?,
+        Err(_) => 30,
+    };
+    anyhow::ensure!((0..=3650).contains(&keep), "WYRMCHIME_VERLAUF: 0–3650");
     let mut loaded = false;
     let net = Network::start(addr.into(), file.into(), true);
     #[cfg(feature = "transcript")]
@@ -234,7 +251,10 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
             let _ = found.blocking_send(m);
         }),
         said: VecDeque::new(),
-        number: 0,
+        // Continues after a restart, so no number is given twice.
+        number: now() as u32,
+        keep,
+        expired: Instant::now(),
         rooms,
         net,
         writing: HashSet::new(),
@@ -276,6 +296,9 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
                     },
                 );
             }
+            // In a lively round, numbers run ahead of the clock.
+            hub.number = hub.number.max(identity::chat_last());
+            hub.expire();
             loaded = true;
         }
         hub.handle(msg[0] as usize, msg[1], &msg[2..]);
@@ -472,6 +495,48 @@ impl Hub {
             reactions: vec![],
         });
         self.number.to_be_bytes()
+    }
+    fn expire(&mut self) {
+        self.expired = Instant::now();
+        if let Err(e) = identity::chat_expire(now() - self.keep * DAY + (self.keep == 0) as i64) {
+            eprintln!("Verlauf: {e}")
+        }
+    }
+    /// Keeps a message to the room for those who come later.
+    fn keep(&mut self, room: u8, number: [u8; 4], who: &Person, text: String) {
+        if self.keep == 0 {
+            return;
+        }
+        if self.expired.elapsed() > Duration::from_secs(3600) {
+            self.expire()
+        }
+        let n = u32::from_be_bytes(number);
+        let m = (n, who.uid, who.name.clone(), now(), text);
+        if let Err(e) = identity::chat_save(room, &m) {
+            eprintln!("Verlauf: {e}")
+        }
+    }
+    fn history(&self, id: usize, room: u8) {
+        if self.keep == 0 {
+            return;
+        }
+        let since = now() - self.keep * DAY;
+        let Ok(all) = identity::chat_read(room, since, HISTORY, HISTORY_SIZE) else {
+            return;
+        };
+        if all.is_empty() {
+            return;
+        }
+        let list = serde_json::to_vec(&all).unwrap_or_default();
+        self.send(id, [&[32][..], &list].concat());
+        for m in &self.said {
+            if m.to == 0 && !m.reactions.is_empty() && all.iter().any(|w| w.0 == m.id) {
+                let mut out = vec![27];
+                out.extend(m.id.to_be_bytes());
+                out.extend(serde_json::to_vec(&m.reactions).unwrap_or_default());
+                self.send(id, out)
+            }
+        }
     }
     /// Those who could read the message and still are in the room.
     fn readers(&self, m: &Said) -> Vec<usize> {
@@ -687,6 +752,7 @@ impl Hub {
             self.send(id, vec![10, r]);
         }
         self.presence(id, id);
+        self.history(id, r);
         for (j, p) in self.peers.iter().enumerate() {
             if p.room == r && j != id {
                 self.presence(j, id);
@@ -814,6 +880,8 @@ impl Hub {
                         self.send(j, m.clone())
                     }
                 }
+                let who = self.peers[id].person.clone();
+                self.keep(room, number, &who, text)
             }
             11 => {
                 let start = d == [1];

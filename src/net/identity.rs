@@ -25,6 +25,8 @@ pub fn init(file: &str) -> Result<()> {
     let db = Db::open(path)?;
     db.execute_batch("PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE, rights INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS chat_room ON chat(room,id);
  CREATE UNIQUE INDEX IF NOT EXISTS one_owner ON users(rights) WHERE rights=4;")?;
     let has_owner: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM users WHERE rights=4)",
@@ -143,8 +145,63 @@ pub fn room_save(id: u8, label: &str, rank: i32) -> Result<()> {
 /// The built-in rooms come back at every start, unless a note says otherwise.
 pub fn room_delete(id: u8) -> Result<()> {
     if id <= 3 {
+        chat_forget(id)?;
         return room_save(id, &format!("#{id}"), -1);
     }
-    store().db.execute("DELETE FROM rooms WHERE id=?1", [id])?;
+    let mut s = store();
+    let tx = s.db.transaction()?;
+    tx.execute("DELETE FROM rooms WHERE id=?1", [id])?;
+    // The number may belong to a different room one day.
+    tx.execute("DELETE FROM chat WHERE room=?1", [id])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// One message of a room: number, person, name, seconds since 1970, text.
+pub type Written = (u32, i64, String, i64, String);
+pub fn chat_save(room: u8, m: &Written) -> Result<()> {
+    store().db.execute(
+        "INSERT OR REPLACE INTO chat VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![m.0, room, m.1, m.2, m.3, m.4],
+    )?;
+    Ok(())
+}
+/// The newest messages since then, oldest first, together at most `size` bytes.
+pub fn chat_read(room: u8, since: i64, count: usize, size: usize) -> Result<Vec<Written>> {
+    let s = store();
+    let mut q = s.db.prepare(
+        "SELECT id,uid,name,at,text FROM chat WHERE room=?1 AND at>=?2 ORDER BY id DESC LIMIT ?3",
+    )?;
+    let rows = q.query_map(rusqlite::params![room, since, count as i64], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    let (mut out, mut used) = (vec![], 2);
+    for row in rows {
+        let m: Written = row?;
+        used += serde_json::to_vec(&m)?.len() + 1;
+        if used > size {
+            break;
+        }
+        out.push(m)
+    }
+    out.reverse();
+    Ok(out)
+}
+/// The highest number given to a stored message.
+pub fn chat_last() -> u32 {
+    let s = store();
+    s.db.query_row("SELECT COALESCE(MAX(id),0) FROM chat", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+pub fn chat_expire(before: i64) -> Result<()> {
+    store()
+        .db
+        .execute("DELETE FROM chat WHERE at<?1", [before])?;
+    Ok(())
+}
+fn chat_forget(room: u8) -> Result<()> {
+    store()
+        .db
+        .execute("DELETE FROM chat WHERE room=?1", [room])?;
     Ok(())
 }

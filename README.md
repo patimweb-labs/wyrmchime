@@ -60,6 +60,7 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 | `WYRMCHIME_SPIELRANG`, `WYRMCHIME_RATSRANG` | Mindestrolle für Spielrunde und Ratssaal: 0 Gast, 1 Mitglied, 2 Moderator, 3 Admin, 4 Inhaber |
 | `WYRMCHIME_MITSCHRIFT` | `1` bietet die Mitschrift an. Beim ersten Start werden etwa 670 MB Modell geladen und geprüft. Braucht gut 1 GB Arbeitsspeicher |
 | `WYRMCHIME_MODELL` | Ordner mit dem Modell, sonst `modell` neben der Einladung |
+| `WYRMCHIME_VERLAUF` | So viele Tage bleiben Nachrichten an einen Raum gespeichert (30). `0` speichert nichts. Private Nachrichten und Dateien stehen nie im Verlauf |
 | `WYRMCHIME_VORSCHAU` | `0` schaltet die Vorschau für Links aus |
 | `GIPHY_API_KEY` | Schlüssel für die GIF-Suche. Ohne ihn fehlt der Reiter |
 | `WYRMCHIME_DATEI_MB`, `WYRMCHIME_DATEIEN_MB` | Größte Datei (100) und Platz für alle zusammen (2000). `0` bei der ersten schaltet Dateien aus |
@@ -95,6 +96,7 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 
 - Es gibt keine Ende-zu-Ende-Verschlüsselung. Wer den Server betreibt, kann Sprache, Bilder, Dateien und auch Direktnachrichten mitlesen.
 - Dateien werden nicht auf Schadsoftware geprüft.
+- Nachrichten an einen Raum stehen unverschlüsselt in der Datenbank des Servers, bis sie ablaufen oder der Raum gelöscht wird.
 - Die Mitschrift bleibt im Arbeitsspeicher des Servers, aber alle im Raum können sie bei sich speichern.
 - Anzeigenamen sind frei wählbar. Im Zweifel zählt die Nutzer-ID.
 - Eine Sperre gilt für die Geräteidentität. Wer die Einladung noch hat, kann mit einem neuen Schlüssel als Gast wiederkommen. Für einen harten Schnitt den Server mit neuem Dateinamen starten und neu einladen. Rollen und Räume beginnen dann von vorn.

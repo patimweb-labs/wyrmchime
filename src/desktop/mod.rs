@@ -121,6 +121,8 @@ struct App {
     art: TextureHandle,
     pointers: theme::Pointers,
     updater: Updater,
+    /// The session tells about new messages.
+    telling: bool,
     /// When to look for a new version again.
     search_at: Instant,
     /// Version whose note was closed.
@@ -185,6 +187,7 @@ impl App {
             art,
             pointers: Default::default(),
             updater: Default::default(),
+            telling: false,
             search_at: Instant::now(),
             later: String::new(),
             dialog: Dialog::None,
@@ -678,6 +681,35 @@ impl App {
         let ctx = ctx.clone();
         self.updater.search(quiet, move || ctx.request_repaint());
     }
+    /// While the connection is being made again.
+    fn lost(&mut self, ctx: &Context) {
+        if !self.v.lost {
+            return;
+        }
+        self.dialog = Dialog::None;
+        Area::new(Id::unique("lost"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(look().side)
+                    .stroke(Stroke::new(1., look().gold))
+                    .corner_radius(round(11))
+                    .inner_margin(18)
+                    .show(ui, |ui| {
+                        ui.set_width(270.);
+                        ui.vertical_centered(|ui| {
+                            ui.add(Spinner::new().size(24.).color(look().gold));
+                            ui.label(title("Verbindung verloren", 17.));
+                            hint(ui, "Wird automatisch wiederhergestellt …");
+                            ui.add_space(4.);
+                            if ui.add(btn(icons::X, "Trennen", Tone::Plain)).clicked() {
+                                self.session.act(Action::Leave)
+                            }
+                        });
+                    });
+            });
+    }
     /// Note at the top of the window. Also there when the server refuses this
     /// version, because it does not depend on a connection.
     fn updates(&mut self, ctx: &Context) {
@@ -891,6 +923,7 @@ impl eframe::App for App {
             }
         }
         if self.dm != 0
+            && !next.lost
             && self.v.people.get(&self.dm).map(|p| p.uid)
                 != next.people.get(&self.dm).map(|p| p.uid)
         {
@@ -904,6 +937,11 @@ impl eframe::App for App {
             self.search_update(ui.ctx(), true);
         }
         self.v = next;
+        let tell = self.profile.notify && !ui.input(|i| i.focused);
+        if tell != self.telling {
+            self.telling = tell;
+            self.session.act(Action::Tell(tell));
+        }
         let preview = self.dialog == Dialog::Camera
             || self.dialog == Dialog::Share && self.profile.video.overlay.on;
         if preview != self.previewing {
@@ -924,6 +962,10 @@ impl eframe::App for App {
                 100
             },
         ));
+        if self.v.lost {
+            // Nothing would arrive.
+            ui.disable();
+        }
         if !self.v.ready {
             self.login(ui)
         } else if self.compact {
@@ -933,6 +975,7 @@ impl eframe::App for App {
         }
         self.dialogs(ui);
         self.updates(ui.ctx());
+        self.lost(ui.ctx());
         if !self.profile.plain_pointer {
             self.pointers.apply(ui.ctx());
         }

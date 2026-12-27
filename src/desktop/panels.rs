@@ -1018,7 +1018,8 @@ impl App {
                 let mut before: Option<&session::Message> = None;
                 let chat = std::mem::take(&mut self.v.chat);
                 for m in &chat {
-                    let same = before.is_some_and(|b| b.kind == m.kind && b.uid == m.uid);
+                    let same = before
+                        .is_some_and(|b| b.kind == m.kind && b.uid == m.uid && b.day() == m.day());
                     let drawn = ui.scope(|ui| {
                         message(ui, m, !same, &mut |ui| {
                             if let Some(f) = &m.file {
@@ -1250,6 +1251,8 @@ impl App {
                 self.language(ui, w);
                 ui.add_space(4.);
                 switch(ui, &mut self.profile.effects, "Effekte im Fenster zeigen");
+                ui.add_space(4.);
+                switch(ui, &mut self.profile.notify, "Neue Nachrichten melden");
                 ui.add_space(4.);
                 if self.v.ready
                     && ui

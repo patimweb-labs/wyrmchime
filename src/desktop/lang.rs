@@ -156,6 +156,8 @@ mod tests {
         "Powered by GIPHY",
         "HTTP/1.1 {code} X\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n",
         "Kein App-Paket gefunden.",
+        "WYRMCHIME_VERLAUF: 0–3650",
+        "Schlüssel",
         "Wyrmchime {} · GPL-3.0",
         "ä https://a.de b www.c.de",
         r"C:\\Windows\\böse.exe",
