@@ -750,7 +750,11 @@ fn a_room_remembers_what_was_written() {
         b.get(4, &format!("{i:02} x"));
         thread::sleep(Duration::from_millis(75));
     }
-    drop((a, b, c, s));
+    // The server shows a message first and stores it right after. Whoever
+    // comes now is served after that.
+    let mut d = s.connect("d");
+    d.get(32, "23 x");
+    drop((a, b, c, d, s));
     // It outlives a restart, and numbers go on.
     let s = Server::start(path.clone());
     let mut a = s.connect("a");
