@@ -1,0 +1,1209 @@
+use crate::net::{files, identity, Network, BAD_NAME, BANNED, KICKED, NO_ACCESS, TOO_MANY};
+use crate::web::{self, Found, Task, Web};
+use anyhow::{bail, Result};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+pub const ROOMS: [&str; 3] = ["Taverne", "Spielrunde", "Ratssaal"];
+pub const ROLES: [&str; 5] = ["Gast", "Mitglied", "Moderator", "Admin", "Inhaber"];
+/// Simultaneous connections with the same device identity.
+const PER_IDENTITY: usize = 3;
+pub const MUTE: i32 = 8;
+pub const SILENT: i32 = 16;
+pub const NO_GAME: i32 = 64;
+pub const NO_COUNCIL: i32 = 128;
+/// Neither camera nor screen.
+pub const NO_VIDEO: i32 = 256;
+const BAN: i32 = 32;
+// Bits of `Person::state`. The lower three come from the person, the rest from here.
+pub const CAMERA: u8 = 8;
+pub const RECEIVES: u8 = 16;
+/// Agrees to be written down while the transcript runs.
+pub const AGREES: u8 = 32;
+/// Kinds of picture in a media message.
+pub const SCREEN: u8 = 0;
+pub const CAM: u8 = 1;
+/// Every camera goes to everyone in the room, so their number is limited.
+const CAMERAS: usize = 16;
+/// Longest chat message in bytes. Long links have to fit.
+pub const TEXT: usize = 2000;
+pub const ACTIONS: [(&str, &str); 21] = [
+    ("info", "Rechte anzeigen"),
+    ("mitglied", "Mitglied"),
+    ("moderator", "Moderator"),
+    ("admin", "Admin"),
+    ("gast", "Gast"),
+    ("stumm", "Mikrofon sperren"),
+    ("sprechen", "Mikrofon freigeben"),
+    ("chatstop", "Chat sperren"),
+    ("chat", "Chat freigeben"),
+    ("videostop", "Video sperren"),
+    ("video", "Video freigeben"),
+    ("spielstop", "Spielrunde sperren"),
+    ("spiel", "Spielrunde freigeben"),
+    ("ruhestop", "Ratssaal sperren"),
+    ("ruhe", "Ratssaal freigeben"),
+    ("lounge", "In die Taverne"),
+    ("spielrunde", "In die Spielrunde"),
+    ("ruhezone", "In den Ratssaal"),
+    ("kick", "Verbindung trennen"),
+    ("sperren", "Identität sperren"),
+    ("entsperren", "Identität entsperren"),
+];
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+pub struct Person {
+    pub state: u8,
+    pub uid: i64,
+    pub name: String,
+    pub rights: i32,
+}
+impl Person {
+    pub fn role(&self) -> &'static str {
+        ROLES
+            .get((self.rights & 7) as usize)
+            .copied()
+            .unwrap_or("?")
+    }
+    pub fn rank(&self) -> i32 {
+        self.rights & 7
+    }
+    fn summary(&self) -> String {
+        let mut s = format!("#{} · {}", self.uid, self.role());
+        for (bit, what) in [
+            (MUTE, "stumm"),
+            (SILENT, "Chat gesperrt"),
+            (NO_VIDEO, "Video gesperrt"),
+            (BAN, "gesperrt"),
+            (NO_GAME, "ohne Spielrunde"),
+            (NO_COUNCIL, "ohne Ratssaal"),
+        ] {
+            if self.rights & bit != 0 {
+                s += " · ";
+                s += what;
+            }
+        }
+        s
+    }
+}
+#[derive(Default, Clone)]
+struct Peer {
+    sharing: bool,
+    watch: bool,
+    /// Pictures dropped on a slow line: nothing but a key frame helps now.
+    broken: HashSet<(usize, u8)>,
+    /// When someone last asked this person for a key frame.
+    asked: HashMap<u8, Instant>,
+    person: Person,
+    room: u8,
+    controls: u16,
+    voices: u16,
+    last_claim: Option<Instant>,
+    /// Last link preview, search and effect of this person.
+    last_page: Option<Instant>,
+    last_search: Option<Instant>,
+    last_effect: Option<Instant>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Room {
+    pub name: String,
+    pub rank: i32,
+    pub count: usize,
+}
+/// A message that can still get reactions and a preview.
+struct Said {
+    id: u32,
+    room: u8,
+    from: i64,
+    /// Identity of the recipient, or 0 for the room.
+    to: i64,
+    reactions: Vec<(String, Vec<i64>)>,
+}
+const REMEMBERED: usize = 400;
+/// Different emoji on one message.
+const REACTIONS: usize = 12;
+/// Effects for the whole window: confetti, fireworks, hearts, sparkles,
+/// bubbles and meteors. 255 lets one emoji fly.
+pub const EFFECTS: u8 = 6;
+pub const FLYING: u8 = 255;
+/// One emoji without joined sequences.
+pub fn valid_emoji(d: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(d).ok()?;
+    let mut c = s.chars();
+    let first = c.next()? as u32;
+    (c.next().is_none() && matches!(first, 0x203C..=0x3299 | 0x1F000..=0x1FAFF)).then_some(s)
+}
+fn soon(last: &mut Option<Instant>, wait: u64) -> bool {
+    if last.is_some_and(|t| t.elapsed() < Duration::from_millis(wait)) {
+        return true;
+    }
+    *last = Some(Instant::now());
+    false
+}
+struct Hub {
+    web: Web,
+    said: VecDeque<Said>,
+    number: u32,
+    rooms: BTreeMap<u8, Room>,
+    peers: [Peer; 65],
+    net: Network,
+    reset: Instant,
+    /// Rooms with a running transcript.
+    writing: HashSet<u8>,
+    #[cfg(feature = "transcript")]
+    scribe: Option<crate::transcript::Transcriber>,
+}
+/// Lines and state changes from the transcript thread come in like messages.
+const SCRIBE: u8 = 200;
+pub fn run(addr: &str, file: &str) -> Result<()> {
+    let minimum = |name| -> Result<i32> {
+        let n = std::env::var(name).unwrap_or_else(|_| "0".into()).parse()?;
+        anyhow::ensure!((0..=4).contains(&n), "{name}: 0–4");
+        Ok(n)
+    };
+    let floor = [
+        0,
+        0,
+        minimum("WYRMCHIME_SPIELRANG")?,
+        minimum("WYRMCHIME_RATSRANG")?,
+    ];
+    let rooms = ROOMS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                (i + 1) as u8,
+                Room {
+                    name: name.to_string(),
+                    rank: floor[i + 1],
+                    count: 0,
+                },
+            )
+        })
+        .collect();
+    let mut loaded = false;
+    let net = Network::start(addr.into(), file.into(), true);
+    #[cfg(feature = "transcript")]
+    let scribe = {
+        let (lines, changes) = (net.injector(), net.injector());
+        crate::transcript::Transcriber::from_env(
+            file,
+            move |l| {
+                let mut m = vec![0, SCRIBE, l.room];
+                m.extend(serde_json::to_vec(&(l.uid, l.name, l.start, l.text)).unwrap_or_default());
+                let _ = lines.blocking_send(m);
+            },
+            move || {
+                let _ = changes.blocking_send(vec![0, SCRIBE]);
+            },
+        )
+    };
+    let found = net.injector();
+    let mut hub = Hub {
+        web: Web::from_env(move |m| {
+            let _ = found.blocking_send(m);
+        }),
+        said: VecDeque::new(),
+        number: 0,
+        rooms,
+        net,
+        writing: HashSet::new(),
+        #[cfg(feature = "transcript")]
+        scribe,
+        peers: std::array::from_fn(|_| Peer::default()),
+        reset: Instant::now(),
+    };
+    while let Some(msg) = hub.net.recv() {
+        if msg[0] == 0 && msg[1] == SCRIBE {
+            hub.scribed(&msg[2..]);
+            continue;
+        }
+        if msg[0] == 0 && msg[1] == web::FOUND {
+            hub.found(&msg[2..]);
+            continue;
+        }
+        if msg[0] == 0 && msg[1] == files::ARRIVED {
+            if let Ok(token) = msg[3..].try_into() {
+                hub.deliver(token)
+            }
+            continue;
+        }
+        if msg[0] == 0 {
+            bail!("{}", String::from_utf8_lossy(&msg[2..]))
+        }
+        if !loaded {
+            for (id, name, rank) in identity::rooms()? {
+                hub.rooms.insert(
+                    id,
+                    Room {
+                        name,
+                        rank,
+                        count: 0,
+                    },
+                );
+            }
+            loaded = true;
+        }
+        hub.handle(msg[0] as usize, msg[1], &msg[2..]);
+    }
+    bail!("Transport beendet")
+}
+
+enum Decision {
+    Update(i32),
+    Kick,
+    Move(u8),
+}
+fn decide(rank: i32, old: i32, op: &str) -> Option<Decision> {
+    let lower = old & 7;
+    if rank < 2 || old < 0 || rank <= lower {
+        return None;
+    }
+    let set = |bit: i32, on: bool| Some(Decision::Update(if on { old | bit } else { old & !bit }));
+    match op {
+        "kick" => Some(Decision::Kick),
+        "lounge" | "spielrunde" | "ruhezone" => Some(Decision::Move(match op {
+            "lounge" => 1,
+            "spielrunde" => 2,
+            _ => 3,
+        })),
+        "stumm" | "sprechen" => set(MUTE, op == "stumm"),
+        "chatstop" | "chat" => set(SILENT, op == "chatstop"),
+        "videostop" | "video" => set(NO_VIDEO, op == "videostop"),
+        _ if rank < 3 => None,
+        "sperren" | "entsperren" => set(BAN, op == "sperren"),
+        "spielstop" | "spiel" => set(NO_GAME, op == "spielstop"),
+        "ruhestop" | "ruhe" => set(NO_COUNCIL, op == "ruhestop"),
+        _ => {
+            let role = ["gast", "mitglied", "moderator", "admin"]
+                .iter()
+                .position(|v| *v == op)? as i32;
+            (role < rank).then_some(Decision::Update((old & !7) | role))
+        }
+    }
+}
+/// Characters that reorder or hide text and so help to imitate someone else.
+pub fn deceptive(c: char, name: bool) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || name
+            && matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{206f}'
+                | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}')
+}
+/// Display and room names: visible, at most 40 bytes, no padding.
+pub fn valid_name(data: &[u8]) -> Option<&str> {
+    let s = valid(data, 40)?;
+    (s.trim() == s && !s.contains("  ") && !s.chars().any(|c| deceptive(c, true))).then_some(s)
+}
+fn valid(data: &[u8], limit: usize) -> Option<&str> {
+    let s = std::str::from_utf8(data).ok()?;
+    (!s.trim().is_empty()
+        && s.len() <= limit
+        && !s.chars().any(|c| c.is_control() || deceptive(c, false)))
+    .then_some(s)
+}
+/// The right that bars someone from one of the built-in rooms.
+pub fn room_lock(room: u8) -> i32 {
+    match room {
+        2 => NO_GAME,
+        3 => NO_COUNCIL,
+        _ => 0,
+    }
+}
+impl Hub {
+    fn send(&self, id: usize, m: Vec<u8>) {
+        self.net.send(id as u8, m)
+    }
+    fn notice(&self, id: usize, text: &str) {
+        self.send(id, [&[8u8][..], text.as_bytes()].concat())
+    }
+    fn presence(&self, to: usize, id: usize) {
+        let peer = &self.peers[id];
+        let mut data = vec![3, id as u8, peer.room];
+        data.extend(serde_json::to_vec(&peer.person).unwrap());
+        self.send(to, data)
+    }
+    fn can_join(&self, acl: i32, r: u8) -> bool {
+        self.rooms
+            .get(&r)
+            .is_some_and(|room| (acl & 7) >= room.rank)
+            && acl >= 0
+            && acl & BAN == 0
+            && acl & room_lock(r) == 0
+    }
+    fn directory(&mut self) {
+        for (&r, info) in &mut self.rooms {
+            info.count = self.peers.iter().filter(|p| p.room == r).count()
+        }
+        let mut m = vec![13];
+        m.extend(serde_json::to_vec(&self.rooms).unwrap());
+        for (j, p) in self.peers.iter().enumerate() {
+            if p.room != 0 {
+                self.send(j, m.clone())
+            }
+        }
+    }
+    fn screen_state(&self, room: u8) {
+        if room == 0 {
+            return;
+        }
+        let source = self
+            .peers
+            .iter()
+            .position(|p| p.room == room && p.sharing)
+            .unwrap_or(0);
+        let count = self
+            .peers
+            .iter()
+            .filter(|p| p.room == room && p.watch)
+            .count();
+        for (j, p) in self.peers.iter().enumerate() {
+            if p.room == room {
+                self.send(j, vec![11, source as u8, count as u8]);
+            }
+        }
+    }
+    fn stop_watching(&mut self, room: u8) {
+        for t in &mut self.peers {
+            if t.room == room {
+                t.watch = false
+            }
+        }
+    }
+    /// 0 off, 1 running, 2 loading, 3 not offered by this server.
+    fn transcript_state(&self, room: u8) -> u8 {
+        #[cfg(feature = "transcript")]
+        if let Some(s) = &self.scribe {
+            return match s.state() {
+                crate::transcript::State::Ready => self.writing.contains(&room) as u8,
+                other => other as u8,
+            };
+        }
+        let _ = room;
+        3
+    }
+    fn show_transcript(&self, room: u8) {
+        for (j, t) in self.peers.iter().enumerate() {
+            if room != 0 && t.room == room {
+                self.send(j, vec![22, self.transcript_state(room)])
+            }
+        }
+    }
+    /// A finished line (room and JSON), or nothing if the model state changed.
+    fn scribed(&mut self, d: &[u8]) {
+        let Some((&room, line)) = d.split_first() else {
+            let rooms: Vec<u8> = self.rooms.keys().copied().collect();
+            for r in rooms {
+                self.show_transcript(r)
+            }
+            return;
+        };
+        if self.writing.contains(&room) {
+            for (j, t) in self.peers.iter().enumerate() {
+                if t.room == room {
+                    self.send(j, [&[23u8][..], line].concat())
+                }
+            }
+        }
+    }
+    fn remember(&mut self, room: u8, from: i64, to: i64) -> [u8; 4] {
+        self.number = self.number.wrapping_add(1);
+        if self.said.len() >= REMEMBERED {
+            self.said.pop_front();
+        }
+        self.said.push_back(Said {
+            id: self.number,
+            room,
+            from,
+            to,
+            reactions: vec![],
+        });
+        self.number.to_be_bytes()
+    }
+    /// Those who could read the message and still are in the room.
+    fn readers(&self, m: &Said) -> Vec<usize> {
+        let mut out = vec![];
+        for (j, t) in self.peers.iter().enumerate() {
+            let uid = t.person.uid;
+            if t.room == m.room && (m.to == 0 || uid == m.to || uid == m.from) {
+                out.push(j)
+            }
+        }
+        out
+    }
+    /// A link in a message gets a preview, but not from people who flood.
+    fn preview(&mut self, id: usize, number: [u8; 4], text: &str) {
+        if !self.web.previews {
+            return;
+        }
+        if let Some(url) = web::first_link(text) {
+            if !soon(&mut self.peers[id].last_page, 1500) {
+                self.web.ask(Task::Page(u32::from_be_bytes(number), url));
+            }
+        }
+    }
+    fn found(&self, d: &[u8]) {
+        let Ok(f) = serde_json::from_slice(d) else {
+            return;
+        };
+        let here = |slot: u8, uid: i64| self.peers[slot as usize].person.uid == uid;
+        match f {
+            Found::Card(number, card) => {
+                let Some(m) = self.said.iter().find(|m| m.id == number) else {
+                    return;
+                };
+                let mut out = vec![26];
+                out.extend(number.to_be_bytes());
+                out.extend(serde_json::to_vec(&card).unwrap_or_default());
+                for j in self.readers(m) {
+                    self.send(j, out.clone())
+                }
+            }
+            Found::Gifs(slot, uid, list) if here(slot, uid) => {
+                let list = serde_json::to_vec(&list).unwrap_or_default();
+                self.send(slot as usize, [&[29][..], &list].concat())
+            }
+            Found::Failed(slot, uid) if here(slot, uid) => {
+                self.notice(slot as usize, "GIPHY antwortet gerade nicht.");
+                self.send(slot as usize, b"\x1d[]".to_vec())
+            }
+            _ => (),
+        }
+    }
+    /// An upload is complete: tell those it was meant for, if they still are
+    /// where they were and the sender may still write.
+    fn deliver(&mut self, token: files::Token) {
+        let Some(e) = files::get(&token) else { return };
+        let same = |slot: u8, uid: i64| {
+            let p = &self.peers[slot as usize];
+            p.person.uid == uid && p.room == e.room
+        };
+        let silent = self.peers[e.slot as usize].person.rights & SILENT != 0;
+        if !same(e.slot, e.uid) || silent || e.to.0 != 0 && !same(e.to.0, e.to.1) {
+            files::remove(&token);
+            if self.peers[e.slot as usize].person.uid == e.uid {
+                self.notice(e.slot as usize, "Die Datei wurde nicht zugestellt.");
+            }
+            return;
+        }
+        let number = self.remember(e.room, e.uid, e.to.1);
+        let mut m = vec![25, e.slot, e.to.0];
+        m.extend(number);
+        m.extend(token);
+        m.extend(e.size.to_be_bytes());
+        m.extend(e.name.as_bytes());
+        for (j, t) in self.peers.iter().enumerate() {
+            let meant = e.to.0 == 0 || j == e.to.0 as usize || j == e.slot as usize;
+            if t.room == e.room && meant {
+                self.send(j, m.clone())
+            }
+        }
+    }
+    fn write_down(&self, id: usize, room: u8, d: &[u8]) {
+        #[cfg(feature = "transcript")]
+        if let Some(s) = &self.scribe {
+            let p = &self.peers[id].person;
+            if self.writing.contains(&room) && p.state & AGREES != 0 {
+                s.voice(id as u8, room, p.uid, &p.name, d)
+            }
+        }
+        #[cfg(not(feature = "transcript"))]
+        let _ = (id, room, d);
+    }
+    fn end_passage(&self, id: usize, keep: bool) {
+        #[cfg(feature = "transcript")]
+        if let Some(s) = &self.scribe {
+            s.end(id as u8, keep)
+        }
+        #[cfg(not(feature = "transcript"))]
+        let _ = (id, keep);
+    }
+    /// Ends with the last person, so nobody walks into a forgotten transcript.
+    fn stop_writing(&mut self, room: u8) {
+        if !self.writing.remove(&room) {
+            return;
+        }
+        for j in 1..65 {
+            if self.peers[j].room == room {
+                self.end_passage(j, false);
+                self.peers[j].person.state &= !AGREES;
+                self.announce(j)
+            }
+        }
+        self.show_transcript(room)
+    }
+    /// Asks for a key frame, at most once per second and source.
+    fn refresh_picture(&mut self, source: usize, media: u8, congested: bool) {
+        let asked = &mut self.peers[source].asked;
+        if asked
+            .get(&media)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        asked.insert(media, Instant::now());
+        self.send(source, vec![19, media, congested as u8]);
+    }
+    fn picture(&mut self, id: usize, d: &[u8]) {
+        let p = &self.peers[id];
+        let (room, media, key) = (p.room, d[1], d[2] & 1 != 0);
+        let live = match media {
+            SCREEN => p.sharing,
+            CAM => p.person.state & CAMERA != 0,
+            _ => false,
+        };
+        if room == 0 || d[0] != room || !live {
+            return;
+        }
+        let mut frame = Vec::with_capacity(d.len() + 2);
+        frame.extend([12, id as u8]);
+        frame.extend(d);
+        let frame = Bytes::from(frame);
+        let mut late = false;
+        for (j, t) in self.peers.iter_mut().enumerate() {
+            let wanted = match media {
+                SCREEN => t.watch,
+                _ => t.person.state & RECEIVES != 0,
+            };
+            if j == id || t.room != room || !wanted {
+                continue;
+            }
+            if !key && t.broken.contains(&(id, media)) {
+                late = true;
+                continue;
+            }
+            // A slow line loses pictures here, and only its own.
+            let sent = self
+                .net
+                .media(j as u8)
+                .is_some_and(|m| m.send(frame.clone(), media == CAM));
+            if sent {
+                t.broken.remove(&(id, media));
+            } else {
+                t.broken.insert((id, media));
+                late = true;
+            }
+        }
+        if late {
+            self.refresh_picture(id, media, true)
+        }
+    }
+    /// Shows a changed person to the room.
+    fn announce(&self, id: usize) {
+        for (j, t) in self.peers.iter().enumerate() {
+            if t.room != 0 && t.room == self.peers[id].room {
+                self.presence(j, id)
+            }
+        }
+    }
+    fn leave(&mut self, id: usize) {
+        self.peers[id].watch = false;
+        self.peers[id].broken.clear();
+        // Changing rooms never takes a running camera along.
+        // Consent to the transcript is given per room, too.
+        self.peers[id].person.state &= !(CAMERA | AGREES);
+        self.end_passage(id, true);
+        let shared = std::mem::take(&mut self.peers[id].sharing);
+        let room = std::mem::take(&mut self.peers[id].room);
+        if shared {
+            // Watching is consent to one particular share.
+            self.stop_watching(room);
+        }
+        if room != 0 && !self.peers.iter().any(|p| p.room == room) {
+            self.writing.remove(&room);
+        }
+        if room != 0 {
+            self.screen_state(room);
+            for (j, p) in self.peers.iter().enumerate() {
+                if p.room == room {
+                    self.send(j, vec![5, id as u8]);
+                }
+            }
+        }
+    }
+    fn disconnect(&mut self, id: usize, code: u8) {
+        self.leave(id);
+        self.peers[id] = Peer::default();
+        self.directory();
+        self.send(id, vec![0, code]);
+    }
+    fn join(&mut self, id: usize, r: u8, moved: bool) {
+        self.leave(id);
+        self.peers[id].room = r;
+        if moved {
+            self.send(id, vec![10, r]);
+        }
+        self.presence(id, id);
+        for (j, p) in self.peers.iter().enumerate() {
+            if p.room == r && j != id {
+                self.presence(j, id);
+                self.presence(id, j)
+            }
+        }
+        self.directory();
+        self.screen_state(r);
+        self.send(id, vec![22, self.transcript_state(r)]);
+        self.send(id, vec![30, self.web.giphy() as u8]);
+    }
+    fn handle(&mut self, id: usize, kind: u8, d: &[u8]) {
+        if self.reset.elapsed() >= Duration::from_secs(1) {
+            self.reset = Instant::now();
+            for p in &mut self.peers {
+                p.controls = 0;
+                p.voices = 0;
+            }
+        }
+        let p = &mut self.peers[id];
+        match kind {
+            0 => {
+                self.leave(id);
+                self.peers[id] = Peer::default();
+                self.directory();
+                return;
+            }
+            1 => {
+                let uid = std::str::from_utf8(d).unwrap_or("").parse().unwrap_or(0);
+                let rights = identity::acl(uid);
+                if uid <= 0 || rights < 0 || rights & BAN != 0 {
+                    self.disconnect(id, BANNED);
+                    return;
+                }
+                if self.peers.iter().filter(|p| p.person.uid == uid).count() >= PER_IDENTITY {
+                    self.disconnect(id, TOO_MANY);
+                    return;
+                }
+                self.peers[id].person = Person {
+                    uid,
+                    rights,
+                    ..Default::default()
+                };
+                return;
+            }
+            _ if p.person.uid == 0 => return,
+            _ => (),
+        }
+        let room = p.room;
+        let acl = p.person.rights;
+        if kind == 2 {
+            if room == 0
+                || acl & MUTE != 0
+                || !(4..=404).contains(&d.len())
+                || d[0] != room
+                || p.voices >= 75
+            {
+                return;
+            }
+            p.voices += 1;
+            self.write_down(id, room, &d[1..]);
+            let mut data = vec![2, id as u8];
+            data.extend(d);
+            for (j, target) in self.peers.iter().enumerate() {
+                if j != id && target.room == room {
+                    self.send(j, data.clone())
+                }
+            }
+            return;
+        }
+        if kind == 12 {
+            if d.len() >= 6 {
+                self.picture(id, d)
+            }
+            return;
+        }
+        p.controls = p.controls.saturating_add(1);
+        if p.controls > 15 {
+            return;
+        }
+        match kind {
+            3 if d.len() >= 2 => {
+                let Some(name) = valid_name(&d[1..]) else {
+                    self.notice(id, "Dieser Name ist nicht erlaubt.");
+                    if room == 0 {
+                        self.disconnect(id, BAD_NAME);
+                    }
+                    return;
+                };
+                if !self.can_join(acl, d[0]) {
+                    self.notice(id, "Raumzugang gesperrt.");
+                    self.send(id, vec![9, room]);
+                    return;
+                }
+                self.peers[id].person.name = name.into();
+                self.join(id, d[0], false)
+            }
+            _ if room == 0 => (),
+            4 => {
+                if acl & SILENT != 0 {
+                    self.notice(id, "Chat gesperrt.");
+                    return;
+                }
+                let Some(s) = valid(d, TEXT) else { return };
+                if s.contains("WC-") && s.len() >= 51 {
+                    self.notice(id, "Bitte Admin-Code über Rechte einlösen.");
+                    return;
+                }
+                let text = s.to_owned();
+                let number = self.remember(room, self.peers[id].person.uid, 0);
+                self.preview(id, number, &text);
+                let mut m = vec![4, id as u8];
+                m.extend(number);
+                m.extend(d);
+                for (j, t) in self.peers.iter().enumerate() {
+                    if t.room == room {
+                        self.send(j, m.clone())
+                    }
+                }
+            }
+            11 => {
+                let start = d == [1];
+                if start == p.sharing {
+                    return;
+                }
+                if start && acl & NO_VIDEO != 0 {
+                    self.notice(id, "Video gesperrt.");
+                    self.screen_state(room);
+                    return;
+                }
+                if start && self.peers.iter().any(|t| t.room == room && t.sharing) {
+                    self.notice(id, "In diesem Raum läuft bereits eine Freigabe.");
+                    self.screen_state(room);
+                    return;
+                }
+                self.peers[id].sharing = start;
+                self.stop_watching(room);
+                self.screen_state(room)
+            }
+            14 => {
+                let source = self.peers.iter().position(|t| t.room == room && t.sharing);
+                let p = &mut self.peers[id];
+                p.watch = d == [1] && !p.sharing && source.is_some();
+                if let (true, Some(source)) = (p.watch, source) {
+                    self.refresh_picture(source, SCREEN, false)
+                }
+                self.screen_state(room)
+            }
+            15 if d.len() >= 2 => {
+                if acl & SILENT != 0 {
+                    self.notice(id, "Chat gesperrt.");
+                    return;
+                }
+                let to = d[0] as usize;
+                let Some(text) = valid(&d[1..], TEXT) else {
+                    return;
+                };
+                if text.contains("WC-") && text.len() >= 51 {
+                    return;
+                }
+                if to == 0 || to >= 65 || self.peers[to].room != room {
+                    return;
+                }
+                let text = text.to_owned();
+                let (from, uid) = (self.peers[id].person.uid, self.peers[to].person.uid);
+                let number = self.remember(room, from, uid);
+                self.preview(id, number, &text);
+                let mut m = vec![15, id as u8, to as u8];
+                m.extend(number);
+                m.extend(&d[1..]);
+                self.send(to, m.clone());
+                if to != id {
+                    self.send(id, m)
+                }
+            }
+            // Reaction to a message, the same one again takes it back.
+            27 if d.len() > 4 && acl & SILENT == 0 => {
+                let number = u32::from_be_bytes(d[..4].try_into().unwrap());
+                let uid = p.person.uid;
+                let Some(emoji) = valid_emoji(&d[4..]) else {
+                    return;
+                };
+                let Some(at) = self.said.iter().position(|m| m.id == number) else {
+                    return;
+                };
+                if !self.readers(&self.said[at]).contains(&id) {
+                    return;
+                }
+                let all = &mut self.said[at].reactions;
+                if let Some((_, who)) = all.iter_mut().find(|r| r.0 == emoji) {
+                    if let Some(i) = who.iter().position(|u| *u == uid) {
+                        who.remove(i);
+                    } else if who.len() < 64 {
+                        // A message to the app has to stay below its limit.
+                        who.push(uid)
+                    }
+                } else if all.len() < REACTIONS {
+                    all.push((emoji.into(), vec![uid]))
+                }
+                all.retain(|r| !r.1.is_empty());
+                let mut m = vec![27];
+                m.extend(number.to_be_bytes());
+                m.extend(serde_json::to_vec(all).unwrap_or_default());
+                for j in self.readers(&self.said[at]) {
+                    self.send(j, m.clone())
+                }
+            }
+            28 if !d.is_empty() && acl & SILENT == 0 => {
+                let flying = d[0] == FLYING;
+                if if flying {
+                    valid_emoji(&d[1..]).is_none()
+                } else {
+                    d.len() != 1 || d[0] >= EFFECTS
+                } {
+                    return;
+                }
+                if soon(&mut p.last_effect, if flying { 150 } else { 2500 }) {
+                    return;
+                }
+                let m = [&[28, id as u8][..], d].concat();
+                for (j, t) in self.peers.iter().enumerate() {
+                    if t.room == room {
+                        self.send(j, m.clone())
+                    }
+                }
+            }
+            29 if self.web.giphy() && acl & SILENT == 0 => {
+                let query = match d {
+                    [] => "",
+                    _ => match valid(d, 80) {
+                        Some(q) => q.trim(),
+                        None => return,
+                    },
+                };
+                let uid = p.person.uid;
+                if soon(&mut p.last_search, 700)
+                    || !self.web.ask(Task::Search(id as u8, uid, query.into()))
+                {
+                    self.notice(id, "Bitte kurz warten.");
+                    self.send(id, b"\x1d[]".to_vec())
+                }
+            }
+            31 if d.len() > 1 && self.web.giphy() && acl & SILENT == 0 => {
+                let (to, uid) = (d[0], p.person.uid);
+                let known = to == 0
+                    || (to as usize) < 65
+                        && to as usize != id
+                        && self.peers[to as usize].room == room;
+                let Some(gif) = valid(&d[1..], 60).filter(|_| known) else {
+                    return;
+                };
+                let target = (to, self.peers[to as usize].person.uid);
+                if soon(&mut self.peers[id].last_search, 700) {
+                    self.notice(id, "Bitte kurz warten.");
+                    return;
+                }
+                let e = files::Entry::new(String::new(), 0, id as u8, uid, room, target);
+                self.web.ask(Task::Gif(gif.into(), e));
+            }
+            // Asks for permission to send a file: number, recipient, size, name.
+            24 if d.len() > 10 => {
+                let (number, to) = (d[0], d[1]);
+                let size = u64::from_be_bytes(d[2..10].try_into().unwrap());
+                let uid = p.person.uid;
+                let known = to == 0
+                    || (to as usize) < 65
+                        && to as usize != id
+                        && self.peers[to as usize].room == room;
+                let answer = if acl & SILENT != 0 {
+                    Err("Chat gesperrt.".to_owned())
+                } else if !known || size == 0 {
+                    Err("Die Datei wurde nicht zugestellt.".to_owned())
+                } else {
+                    let name = files::clean_name(&String::from_utf8_lossy(&d[10..]));
+                    let target = (to, self.peers[to as usize].person.uid);
+                    files::offer(files::Entry::new(name, size, id as u8, uid, room, target))
+                };
+                match answer {
+                    Ok(token) => self.send(id, [&[24, number][..], &token].concat()),
+                    Err(why) => {
+                        self.notice(id, &why);
+                        self.send(id, vec![24, number])
+                    }
+                }
+            }
+            16 if d.len() == 1 => {
+                p.person.state = (p.person.state & !7) | (d[0] & 7);
+                self.announce(id)
+            }
+            19 if d.len() == 2 => {
+                let source = d[0] as usize;
+                if source < 65 && self.peers[source].room == room && d[1] <= CAM {
+                    self.refresh_picture(source, d[1], false)
+                }
+            }
+            20 => {
+                let on = d == [1];
+                if on == (p.person.state & CAMERA != 0) {
+                    return;
+                }
+                if on {
+                    let running = |t: &&Peer| t.room == room && t.person.state & CAMERA != 0;
+                    let refused = if acl & NO_VIDEO != 0 {
+                        Some("Video gesperrt.")
+                    } else if self.peers.iter().filter(running).count() >= CAMERAS {
+                        Some("In diesem Raum laufen schon zu viele Kameras.")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = refused {
+                        self.notice(id, why);
+                        // Repeats the truth, so the app switches its camera off.
+                        self.presence(id, id);
+                        return;
+                    }
+                }
+                self.peers[id].person.state ^= CAMERA;
+                self.announce(id)
+            }
+            21 => {
+                let on = d == [1];
+                if on == (p.person.state & RECEIVES != 0) {
+                    return;
+                }
+                p.person.state ^= RECEIVES;
+                self.announce(id);
+                if on {
+                    for j in 1..65 {
+                        let t = &self.peers[j];
+                        if t.room == room && t.person.state & CAMERA != 0 {
+                            self.refresh_picture(j, CAM, false)
+                        }
+                    }
+                }
+            }
+            17 if d.len() > 1 && acl & 7 >= 3 => {
+                let Some(name) = valid_name(&d[1..]) else {
+                    self.notice(id, "Dieser Raumname ist nicht erlaubt (höchstens 40 Byte).");
+                    return;
+                };
+                let Some(idx) = (4..=32).find(|i| !self.rooms.contains_key(i)) else {
+                    self.notice(id, "Raumlimit erreicht.");
+                    return;
+                };
+                if d[0] > 3
+                    || self
+                        .rooms
+                        .values()
+                        .any(|r| r.name.eq_ignore_ascii_case(name))
+                    || identity::room_save(idx, name, d[0] as i32).is_err()
+                {
+                    self.notice(id, "Raum konnte nicht angelegt werden.");
+                    return;
+                }
+                self.rooms.insert(
+                    idx,
+                    Room {
+                        name: name.into(),
+                        rank: d[0] as i32,
+                        count: 0,
+                    },
+                );
+                self.directory()
+            }
+            18 if d.len() == 1 && acl & 7 >= 3 => {
+                if d[0] < 4
+                    || self.peers.iter().any(|t| t.room == d[0])
+                    || identity::room_delete(d[0]).is_err()
+                {
+                    self.notice(id, "Nur leere eigene Räume können gelöscht werden.");
+                    return;
+                }
+                self.rooms.remove(&d[0]);
+                self.directory()
+            }
+            22 => {
+                let on = d == [1];
+                if acl & 7 < 1 {
+                    self.notice(
+                        id,
+                        "Die Mitschrift können nur Mitglieder starten und beenden.",
+                    );
+                } else if on && self.transcript_state(room) == 0 {
+                    self.writing.insert(room);
+                    self.peers[id].person.state |= AGREES;
+                    self.announce(id);
+                } else if !on {
+                    self.stop_writing(room);
+                    return;
+                }
+                self.show_transcript(room)
+            }
+            23 => {
+                let on = d == [1] && self.writing.contains(&room);
+                if on == (p.person.state & AGREES != 0) {
+                    return;
+                }
+                p.person.state ^= AGREES;
+                self.end_passage(id, false);
+                self.announce(id)
+            }
+            6 => {
+                if p.last_claim
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                {
+                    self.notice(id, "Bitte kurz warten.");
+                    return;
+                }
+                p.last_claim = Some(Instant::now());
+                let uid = p.person.uid;
+                if identity::claim(uid, d) == 1 {
+                    self.refresh(id, uid, 4)
+                } else {
+                    self.notice(id, "Code ungültig oder bereits vergeben.")
+                }
+            }
+            7 => {
+                if let Some(cmd) = valid(d, 80) {
+                    self.manage(id, cmd)
+                }
+            }
+            _ => (),
+        }
+    }
+    fn manage(&mut self, id: usize, cmd: &str) {
+        let rank = self.peers[id].person.rank();
+        let denied = "Keine Berechtigung.";
+        if rank < 2 {
+            self.notice(id, denied);
+            return;
+        }
+        let Some((op, arg)) = cmd.split_once(' ') else {
+            return;
+        };
+        let uid = arg.parse().unwrap_or(0);
+        let old = identity::acl(uid);
+        if uid <= 0 || old < 0 {
+            self.notice(id, "Unbekannte Nutzer-ID.");
+            return;
+        }
+        if op == "info" {
+            self.notice(
+                id,
+                &Person {
+                    uid,
+                    rights: old,
+                    ..Default::default()
+                }
+                .summary(),
+            );
+            return;
+        }
+        match decide(rank, old, op) {
+            Some(Decision::Update(new)) => {
+                if identity::change(uid, old, new) == 1 {
+                    self.refresh(id, uid, new)
+                } else {
+                    self.notice(id, "Datenbankfehler.")
+                }
+            }
+            Some(Decision::Move(r)) if self.can_join(old, r) => {
+                let mut moved = false;
+                for j in 1..65 {
+                    if self.peers[j].person.uid == uid
+                        && self.peers[j].room != 0
+                        && self.peers[j].room != r
+                    {
+                        self.join(j, r, true);
+                        self.notice(j, "Du wurdest verschoben. Mikrofon ausgeschaltet.");
+                        moved = true;
+                    }
+                }
+                self.notice(
+                    id,
+                    if moved {
+                        "Person verschoben."
+                    } else {
+                        "Offline oder schon im Zielraum."
+                    },
+                )
+            }
+            Some(Decision::Kick) => {
+                for j in 1..65 {
+                    if self.peers[j].person.uid == uid {
+                        self.disconnect(j, KICKED)
+                    }
+                }
+                self.notice(id, "Verbindung getrennt.")
+            }
+            _ => self.notice(id, denied),
+        }
+    }
+    fn refresh(&mut self, actor: usize, uid: i64, rights: i32) {
+        let text = Person {
+            uid,
+            rights,
+            ..Default::default()
+        }
+        .summary();
+        self.notice(actor, &text);
+        for j in 1..65 {
+            if self.peers[j].person.uid != uid {
+                continue;
+            }
+            let r = self.peers[j].room;
+            if rights & BAN != 0 || (r > 0 && !self.can_join(rights, r)) {
+                self.disconnect(j, if rights & BAN != 0 { BANNED } else { NO_ACCESS });
+                continue;
+            }
+            self.peers[j].person.rights = rights;
+            if rights & NO_VIDEO != 0 {
+                self.peers[j].person.state &= !CAMERA;
+                if std::mem::take(&mut self.peers[j].sharing) {
+                    self.stop_watching(r);
+                    self.screen_state(r);
+                }
+            }
+            if r != 0 {
+                if j != actor {
+                    self.notice(j, &format!("Deine Rechte wurden geändert: {text}"))
+                }
+                for (k, p) in self.peers.iter().enumerate() {
+                    if p.room == r {
+                        self.presence(k, j)
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn names_cannot_hide_or_reorder_text() {
+    for ok in ["Mira", "Jörg der Große", "Ольга", "龍"] {
+        assert_eq!(valid_name(ok.as_bytes()), Some(ok));
+    }
+    for bad in [
+        "",
+        " ",
+        " Mira",
+        "Mira ",
+        "Mi  ra",
+        "Mi\u{200b}ra",
+        "\u{3164}",
+        "Mira\u{202e}",
+        "Mira\n",
+        &"x".repeat(41),
+    ] {
+        assert_eq!(valid_name(bad.as_bytes()), None, "{bad:?}");
+    }
+    assert!(valid("👩‍🚀 los".as_bytes(), 500).is_some());
+    assert!(valid("a\u{202e}b".as_bytes(), 500).is_none());
+}
+#[test]
+fn only_single_emoji_react() {
+    for good in ["👍", "❤", "🐉", "⭐"] {
+        assert!(valid_emoji(good.as_bytes()).is_some(), "{good}");
+    }
+    for bad in ["", "a", "👍👍", "ü", "\u{202e}", "<b>"] {
+        assert!(valid_emoji(bad.as_bytes()).is_none(), "{bad}");
+    }
+}
+#[test]
+fn hierarchy() {
+    assert!(decide(3, 3, "kick").is_none());
+    assert!(decide(2, 0, "admin").is_none());
+    assert!(decide(3, 0, "admin").is_none());
+    assert!(decide(4, 4, "gast").is_none());
+    assert!(matches!(decide(4, 8, "admin"), Some(Decision::Update(11))));
+    assert!(matches!(decide(2, 1, "stumm"), Some(Decision::Update(9))));
+}

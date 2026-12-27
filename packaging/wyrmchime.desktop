@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Wyrmchime
+GenericName=Voice Chat
+GenericName[de]=Sprachchat
+Comment=Voice and text chat for your party
+Comment[de]=Sprach- und Textchat für deine Spielrunde
+Exec=wyrmchime
+Icon=wyrmchime
+StartupWMClass=wyrmchime
+Categories=Network;Chat;Audio;
+Terminal=false

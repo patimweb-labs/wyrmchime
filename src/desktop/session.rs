@@ -1,0 +1,1017 @@
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use wyrmchime::{
+    audio::Source,
+    audio::{self, Devices, Engine, Settings},
+    net::{
+        files::{self, Job, Token, Transfer},
+        Network,
+    },
+    screen::Capture,
+    server::{Person, Room, CAM, CAMERA, MUTE, RECEIVES, SCREEN},
+    video::{
+        self,
+        camera::Camera,
+        publish::Publisher,
+        viewer::{Pictures, Viewer},
+        Live, Slot,
+    },
+    web::{Card, Gif},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub server: String,
+    pub file: String,
+    pub settings: Settings,
+    /// Show effects that others start.
+    pub effects: bool,
+    pub video: video::Settings,
+    /// Two letters, or empty for the language of the system.
+    pub lang: String,
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_default(),
+            server: "127.0.0.1:7443".into(),
+            file: "einladung.wc".into(),
+            settings: Settings::default(),
+            effects: true,
+            video: video::Settings::default(),
+            lang: String::new(),
+        }
+    }
+}
+impl Profile {
+    fn path() -> std::path::PathBuf {
+        wyrmchime::profile_dir().join("settings.json")
+    }
+    pub fn load() -> Self {
+        std::fs::read(Self::path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) -> Result<()> {
+        let f = Self::path();
+        std::fs::create_dir_all(f.parent().unwrap())?;
+        // Replace in one step, so a crash cannot leave half a file behind.
+        let tmp = f.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(tmp, f)?;
+        Ok(())
+    }
+}
+/// Who a line comes from. Never derived from the freely chosen name.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Room,
+    PrivateFrom,
+    PrivateTo,
+    System,
+}
+#[derive(Clone)]
+pub struct Message {
+    pub kind: Kind,
+    pub uid: i64,
+    pub name: String,
+    pub text: String,
+    pub time: String,
+    pub file: Option<Shared>,
+    /// Number on the server, 0 for notices.
+    pub id: u32,
+    pub card: Option<Card>,
+    pub reactions: Vec<(String, Vec<i64>)>,
+}
+/// A file someone sent. It stays on the server for a day.
+#[derive(Clone)]
+pub struct Shared {
+    pub token: Token,
+    pub name: String,
+    pub size: u64,
+}
+impl Shared {
+    /// Small pictures appear right in the chat.
+    pub fn picture(&self) -> bool {
+        self.size <= 10_000_000 && self.ends(&[".png", ".jpg", ".jpeg", ".gif", ".webp"])
+    }
+    /// Videos of a kind the built-in player may know.
+    pub fn video(&self) -> bool {
+        self.size <= 300_000_000 && self.ends(&[".mp4", ".m4v", ".mov"])
+    }
+    fn ends(&self, with: &[&str]) -> bool {
+        let name = self.name.to_lowercase();
+        with.iter().any(|e| name.ends_with(e))
+    }
+}
+/// One passage of the transcript.
+#[derive(Clone)]
+pub struct Line {
+    pub uid: i64,
+    pub name: String,
+    pub start: u64,
+    pub text: String,
+}
+#[derive(Default, Clone)]
+pub struct View {
+    pub ready: bool,
+    pub connecting: bool,
+    pub error: String,
+    pub audio_error: String,
+    pub devices: Devices,
+    pub room: u8,
+    pub rooms: BTreeMap<u8, Room>,
+    pub people: BTreeMap<u8, Person>,
+    pub me: u8,
+    pub muted: bool,
+    pub deaf: bool,
+    pub away: bool,
+    pub testing: bool,
+    pub speaking: HashMap<u8, Instant>,
+    pub gains: HashMap<u8, f32>,
+    pub level: f32,
+    pub played: f32,
+    pub rtt: u8,
+    pub loss: u8,
+    pub rate: i32,
+    pub chat: VecDeque<Message>,
+    /// Counts server notices, so the window shows each one once.
+    pub notices: u32,
+    pub source: u8,
+    pub watching: bool,
+    pub viewers: u8,
+    pub cameras: Vec<String>,
+    /// The own camera is on for the others.
+    pub camera: bool,
+    pub camera_error: String,
+    /// Sent video in bits per second.
+    pub video_rate: u32,
+    /// 0 off, 1 running, 2 loading, 3 not offered by the server.
+    pub transcript: u8,
+    pub lines: Vec<Line>,
+    /// The file on its way, and how many wait behind it.
+    pub upload: Option<(String, Arc<Transfer>, usize)>,
+    pub downloads: BTreeMap<Token, Arc<Transfer>>,
+    /// Pictures for the chat, loaded into memory.
+    pub previews: BTreeMap<Token, Arc<Transfer>>,
+    /// The server can search GIFs.
+    pub giphy: bool,
+    /// Result of the last search.
+    pub gifs: Option<Vec<Gif>>,
+    /// Start, sender, kind and emoji.
+    pub effects: Vec<(Instant, u8, u8, String)>,
+}
+impl View {
+    fn post(&mut self, kind: Kind, from: u8, text: String) {
+        if self.chat.len() >= 160 {
+            self.chat.pop_front();
+        }
+        if kind == Kind::System {
+            self.notices = self.notices.wrapping_add(1);
+        }
+        let person = self.people.get(&from);
+        self.chat.push_back(Message {
+            kind,
+            uid: person.map_or(0, |p| p.uid),
+            name: person.map_or_else(|| "?".into(), |p| p.name.clone()),
+            text,
+            time: jiff::Zoned::now().strftime("%H:%M").to_string(),
+            file: None,
+            id: 0,
+            card: None,
+            reactions: vec![],
+        });
+    }
+    fn number(&mut self, n: &[u8]) {
+        if let (Some(m), Ok(n)) = (self.chat.back_mut(), n.try_into()) {
+            m.id = u32::from_be_bytes(n)
+        }
+    }
+    fn find(&mut self, n: &[u8]) -> Option<&mut Message> {
+        let id = u32::from_be_bytes(n.try_into().ok()?);
+        self.chat.iter_mut().rev().find(|m| m.id == id)
+    }
+    pub fn display(&self, id: u8) -> String {
+        self.people
+            .get(&id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "?".into())
+    }
+}
+pub enum Action {
+    Connect(Profile),
+    Leave,
+    Send(Vec<u8>),
+    /// Files for the room (0) or one person.
+    Files(Vec<PathBuf>, u8),
+    ForgetGifs,
+    /// Load something small into memory, and forget it again.
+    Load(Token, u64),
+    Drop(Token),
+    /// Sound of a video.
+    Sound(Option<Arc<dyn Source>>),
+    /// Save a file here.
+    Save(Shared, PathBuf),
+    Mute,
+    Deaf,
+    Away,
+    Hold(bool),
+    Apply(Settings),
+    Refresh,
+    Test(bool),
+    Tone,
+    Gain(u8, f32),
+    Share(bool),
+    Camera(bool),
+    /// Own picture in the settings, visible to nobody else.
+    Preview(bool),
+    Video(video::Settings),
+    Watch(bool),
+    Stop,
+}
+pub struct Session {
+    pub tx: Sender<Action>,
+    pub view: Arc<Mutex<View>>,
+    /// What the others send.
+    pub pictures: Pictures,
+    /// What the own camera sees, effects included.
+    pub mirror: Arc<Slot>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Action::Stop);
+    }
+}
+impl Session {
+    pub fn start(profile: Profile) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let view = Arc::new(Mutex::new(View {
+            muted: true,
+            ..Default::default()
+        }));
+        let output = view.clone();
+        let viewer = Viewer::default();
+        let pictures = viewer.pictures.clone();
+        let mirror = Arc::new(Slot::default());
+        let slot = mirror.clone();
+        std::thread::Builder::new()
+            .name("voice".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || worker(rx, output, profile, viewer, slot))
+            .unwrap();
+        Self {
+            tx,
+            view,
+            pictures,
+            mirror,
+        }
+    }
+    pub fn act(&self, a: Action) {
+        let _ = self.tx.send(a);
+    }
+}
+struct Call {
+    net: Option<Network>,
+    engine: Option<Engine>,
+    cap: Option<Capture>,
+    /// Files that wait, the one the server was asked about, and its number.
+    sound: Option<Arc<dyn Source>>,
+    files: VecDeque<(PathBuf, u8)>,
+    offered: Option<(PathBuf, String, u64, Instant)>,
+    number: u8,
+    camera: Option<Camera>,
+    /// Pictures of the camera and of the screen, shared with their threads.
+    face: Arc<Slot>,
+    screen: Arc<Slot>,
+    live: Live,
+    send_cam: Option<Publisher>,
+    send_screen: Option<Publisher>,
+    viewer: Viewer,
+    preview: bool,
+    /// Camera switched on here, but not yet confirmed by the server.
+    asked: Option<Instant>,
+    retry: Instant,
+    v: View,
+    profile: Profile,
+    held: bool,
+    sequence: u16,
+    requested: bool,
+}
+impl Call {
+    fn send(&self, d: Vec<u8>) {
+        if let Some(n) = &self.net {
+            n.send(1, d)
+        }
+    }
+    fn state(&self) {
+        if self.v.ready {
+            self.send(vec![
+                16,
+                self.v.muted as u8 | ((self.v.deaf as u8) << 1) | ((self.v.away as u8) << 2),
+            ])
+        }
+    }
+    fn stop_camera(&mut self) {
+        self.v.camera = false;
+        self.asked = None;
+        self.send_cam = None;
+    }
+    fn others(&self) -> impl Iterator<Item = (&u8, &Person)> {
+        self.v.people.iter().filter(|(id, _)| **id != self.v.me)
+    }
+    /// Starts and stops capture and senders to match what is wanted now.
+    fn video(&mut self) {
+        let overlay = self.cap.is_some() && self.profile.video.overlay.on;
+        let needed = self.v.camera || self.preview || overlay;
+        if let Some(Ok(e)) = self.camera.as_ref().map(|c| c.failed.try_recv()) {
+            self.camera = None;
+            self.v.camera_error = e.clone();
+            if self.v.camera {
+                self.stop_camera();
+                self.send(vec![20, 0]);
+            }
+            if self.preview {
+                self.preview = false;
+            } else {
+                self.v.post(Kind::System, 0, format!("Kamera: {e}"));
+            }
+            self.profile.video.overlay.on = false;
+            self.live.lock().unwrap().overlay.on = false;
+            return;
+        }
+        if !needed {
+            self.camera = None;
+        } else if self.camera.is_none() {
+            self.v.camera_error.clear();
+            self.camera = Some(Camera::start(self.live.clone(), self.face.clone()));
+        }
+        let Some(out) = self.net.as_ref().and_then(|n| n.media(1)) else {
+            return;
+        };
+        let start = |media, slot: &Arc<Slot>| {
+            let (slot, face, live) = (slot.clone(), self.face.clone(), self.live.clone());
+            Publisher::start(media, self.v.room, slot, face, live, out.clone())
+        };
+        let confirmed = self
+            .v
+            .people
+            .get(&self.v.me)
+            .is_some_and(|p| p.state & CAMERA != 0);
+        if self.v.camera && confirmed {
+            if self.send_cam.is_none() {
+                self.send_cam = Some(start(CAM, &self.face));
+            }
+        } else {
+            self.send_cam = None;
+        }
+        if self.cap.is_none() {
+            self.send_screen = None;
+        } else if self.send_screen.is_none() {
+            self.send_screen = Some(start(SCREEN, &self.screen));
+        }
+        // Nothing is encoded unless somebody wants to see it.
+        let seen = self.others().any(|(_, p)| p.state & RECEIVES != 0);
+        let mut rate = 0;
+        for (p, on) in [
+            (&self.send_cam, seen),
+            (&self.send_screen, self.v.viewers > 0),
+        ] {
+            if let Some(p) = p {
+                p.wanted(on);
+                rate += p.bps();
+            }
+        }
+        self.v.video_rate = rate;
+        if self
+            .asked
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(4))
+        {
+            self.stop_camera();
+        }
+        // Ask again for pictures that never came.
+        if self.retry.elapsed() > Duration::from_millis(1500) {
+            self.retry = Instant::now();
+            let have = self.viewer.pictures.lock().unwrap();
+            let missing: Vec<_> = self
+                .others()
+                .filter(|(_, p)| self.profile.video.receive && p.state & CAMERA != 0)
+                .map(|(id, _)| (*id, CAM))
+                .chain(self.v.watching.then_some((self.v.source, SCREEN)))
+                .filter(|s| !have.contains_key(s))
+                .collect();
+            drop(have);
+            for (id, media) in missing {
+                self.send(vec![19, id, media])
+            }
+        }
+        for (id, media) in self.viewer.lost.try_iter() {
+            self.send(vec![19, id, media])
+        }
+    }
+    fn unsent(&mut self, name: &str) {
+        self.v
+            .post(Kind::System, 0, format!("Datei nicht gesendet: {name}"))
+    }
+    /// One file after the other: ask the server, then send.
+    fn send_files(&mut self) {
+        if let Some((name, t, _)) = &self.v.upload {
+            if t.running() {
+                let waiting = self.files.len();
+                if let Some(u) = &mut self.v.upload {
+                    u.2 = waiting
+                }
+                return;
+            }
+            let (name, bad) = (
+                name.clone(),
+                !t.finished() && !t.cancel.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            self.v.upload = None;
+            if bad {
+                self.unsent(&name)
+            }
+        }
+        if let Some((_, name, _, at)) = &self.offered {
+            if at.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+            let name = name.clone();
+            self.offered = None;
+            self.unsent(&name)
+        }
+        let Some((path, to)) = self.files.pop_front() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = files::clean_name(&name);
+        let size = std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0);
+        let Some(size) = size.map(|m| m.len()) else {
+            self.unsent(&name);
+            return;
+        };
+        self.number = self.number.wrapping_add(1);
+        let mut m = vec![24, self.number, to];
+        m.extend(size.to_be_bytes());
+        m.extend(name.as_bytes());
+        self.send(m);
+        self.offered = Some((path, name, size, Instant::now()));
+    }
+    fn disconnect(&mut self) {
+        self.files.clear();
+        self.offered = None;
+        self.stop_camera();
+        self.send_screen = None;
+        self.viewer.clear();
+        self.cap = None;
+        self.net = None;
+        self.engine = None;
+        self.held = false;
+        self.requested = false;
+        self.v = View {
+            muted: true,
+            devices: self.v.devices.clone(),
+            cameras: self.v.cameras.clone(),
+            ..Default::default()
+        };
+    }
+    fn open_audio(&mut self, sys: Option<&sdl2::AudioSubsystem>) {
+        self.engine = None;
+        match sys
+            .ok_or_else(|| anyhow::anyhow!("Kein Audio-System"))
+            .and_then(|s| Engine::new(s, self.profile.settings.clone()))
+        {
+            Ok(e) => {
+                self.v.audio_error.clear();
+                self.engine = Some(e);
+            }
+            Err(e) => self.v.audio_error = e.to_string(),
+        }
+    }
+    fn receive(&self) {
+        let on = self.profile.video.receive;
+        self.send(vec![21, on as u8]);
+        if !on {
+            for (id, _) in self.others() {
+                self.viewer.forget((*id, CAM))
+            }
+        }
+    }
+    fn action(&mut self, a: Action, sys: Option<&sdl2::AudioSubsystem>) {
+        use Action::*;
+        match a {
+            Connect(p) => {
+                self.disconnect();
+                self.profile = p;
+                *self.live.lock().unwrap() = self.profile.video.clone();
+                self.v.connecting = true;
+                self.net = Some(Network::start(
+                    self.profile.server.clone(),
+                    self.profile.file.clone(),
+                    false,
+                ));
+            }
+            Leave => self.disconnect(),
+            Send(d) => self.send(d),
+            Files(paths, to) => {
+                if self.v.ready {
+                    self.files.extend(paths.into_iter().map(|p| (p, to)))
+                }
+            }
+            ForgetGifs => self.v.gifs = None,
+            Load(token, size) => {
+                if self.v.previews.contains_key(&token) {
+                    return;
+                }
+                let net = self.net.as_ref();
+                if let Some(t) = net.and_then(|n| n.transfer(token, size, Job::Download(None))) {
+                    self.v.previews.insert(token, t);
+                }
+            }
+            Drop(token) => {
+                if let Some(t) = self.v.previews.remove(&token) {
+                    t.cancel.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
+            }
+            Sound(s) => self.sound = s,
+            Save(f, path) => {
+                let job = Job::Download(Some(path));
+                if let Some(t) = self
+                    .net
+                    .as_ref()
+                    .and_then(|n| n.transfer(f.token, f.size, job))
+                {
+                    self.v.downloads.insert(f.token, t);
+                }
+            }
+            Mute => {
+                self.v.muted = !self.v.muted;
+                self.held = false;
+                self.state()
+            }
+            Deaf => {
+                self.v.deaf = !self.v.deaf;
+                self.state()
+            }
+            Away => {
+                self.v.away = !self.v.away;
+                self.state()
+            }
+            Hold(b) => self.held = b,
+            Apply(settings) => {
+                self.profile.settings = settings;
+                self.open_audio(sys);
+                self.held = false;
+                if let Some(e) = &mut self.engine {
+                    e.gains = self.v.gains.clone()
+                }
+            }
+            Refresh => {
+                self.v.cameras = video::camera::devices();
+                if let Some(s) = sys {
+                    self.v.devices = audio::devices(s)
+                }
+            }
+            Test(b) => {
+                if b && self.engine.is_none() {
+                    self.open_audio(sys)
+                }
+                self.v.testing = b;
+                if b {
+                    self.v.muted = true;
+                    self.state()
+                }
+            }
+            Tone => {
+                if self.engine.is_none() {
+                    self.open_audio(sys)
+                }
+                if let Some(e) = &mut self.engine {
+                    e.tone()
+                }
+            }
+            Gain(id, g) => {
+                self.v.gains.insert(id, g);
+                if let Some(e) = &mut self.engine {
+                    e.gains.insert(id, g);
+                }
+            }
+            Share(b) => {
+                self.requested = b;
+                if !b {
+                    self.cap = None;
+                }
+                self.send(vec![11, b as u8]);
+            }
+            Camera(b) => {
+                if b == self.v.camera || b && !self.v.ready {
+                    return;
+                }
+                self.stop_camera();
+                if b {
+                    self.v.camera = true;
+                    self.asked = Some(Instant::now());
+                }
+                self.send(vec![20, b as u8]);
+            }
+            Preview(b) => {
+                self.preview = b;
+                self.v.camera_error.clear();
+            }
+            Video(new) => {
+                let old = std::mem::replace(&mut self.profile.video, new.clone());
+                if (&old.camera, old.hd) != (&new.camera, new.hd) {
+                    // Opened again with the new choice.
+                    self.camera = None;
+                }
+                if old.receive != new.receive {
+                    self.receive()
+                }
+                *self.live.lock().unwrap() = new;
+            }
+            Watch(b) => {
+                self.v.watching = b;
+                self.viewer.forget((self.v.source, SCREEN));
+                self.send(vec![14, b as u8]);
+            }
+            Stop => (),
+        }
+    }
+    fn handle(&mut self, msg: Vec<u8>, sys: Option<&sdl2::AudioSubsystem>) {
+        let d = &msg[2..];
+        let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+        match msg[1] {
+            0 => {
+                self.disconnect();
+                self.v.error = if d.is_empty() {
+                    "Die Verbindung wurde getrennt.".into()
+                } else {
+                    text(d)
+                };
+            }
+            1 => {
+                self.open_audio(sys);
+                let mut m = vec![3, 1];
+                m.extend(self.profile.name.as_bytes());
+                self.send(m)
+            }
+            2 if d.len() >= 5 && self.v.room == d[1] && self.v.people.contains_key(&d[0]) => {
+                self.v.speaking.insert(d[0], Instant::now());
+                if let Some(e) = &mut self.engine {
+                    let _ = e.receive(d[0], u16::from_be_bytes([d[2], d[3]]), &d[4..]);
+                }
+            }
+            3 if d.len() > 2 => {
+                let Ok(person) = serde_json::from_slice::<Person>(&d[2..]) else {
+                    return;
+                };
+                if self.v.me == 0 {
+                    self.v.me = d[0];
+                    self.v.ready = true;
+                    self.v.connecting = false;
+                    self.state();
+                    self.receive();
+                }
+                if d[0] == self.v.me && self.v.room != d[1] {
+                    self.v.room = d[1];
+                    self.v.people.clear();
+                    self.v.speaking.clear();
+                    self.v.gains.clear();
+                    self.v.chat.clear();
+                    self.v.lines.clear();
+                    self.v.transcript = 3;
+                    self.stop_camera();
+                    self.send_screen = None;
+                    self.viewer.clear();
+                    self.v.source = 0;
+                    self.v.watching = false;
+                    self.cap = None;
+                    self.requested = false;
+                    if let Some(e) = &mut self.engine {
+                        e.clear()
+                    }
+                }
+                if self.v.room == d[1] {
+                    let on = person.state & CAMERA != 0;
+                    if d[0] != self.v.me {
+                        if !on {
+                            self.viewer.forget((d[0], CAM))
+                        }
+                    } else if on {
+                        self.asked = None;
+                        if !self.v.camera {
+                            // Never film on the server's word.
+                            self.send(vec![20, 0]);
+                        }
+                    } else if self.v.camera && self.asked.is_none() {
+                        self.stop_camera();
+                    }
+                    self.v.people.insert(d[0], person);
+                }
+            }
+            4 if d.len() > 5 => {
+                self.v.post(Kind::Room, d[0], text(&d[5..]));
+                self.v.number(&d[1..5]);
+            }
+            26 if d.len() > 4 => {
+                if let (Some(m), Ok(card)) = (self.v.find(&d[..4]), serde_json::from_slice(&d[4..]))
+                {
+                    m.card = Some(card)
+                }
+            }
+            27 if d.len() > 4 => {
+                if let (Some(m), Ok(all)) = (self.v.find(&d[..4]), serde_json::from_slice(&d[4..]))
+                {
+                    m.reactions = all
+                }
+            }
+            28 if d.len() > 1 => {
+                let e = &mut self.v.effects;
+                e.retain(|e| e.0.elapsed() < Duration::from_secs(5));
+                if e.len() < 40 {
+                    e.push((Instant::now(), d[0], d[1], text(&d[2..])))
+                }
+            }
+            29 => self.v.gifs = serde_json::from_slice(d).ok(),
+            30 if d.len() == 1 => self.v.giphy = d[0] & 1 != 0,
+            5 if !d.is_empty() => {
+                self.v.people.remove(&d[0]);
+                self.viewer.forget((d[0], CAM));
+                self.v.gains.remove(&d[0]);
+                self.v.speaking.remove(&d[0]);
+                if let Some(e) = &mut self.engine {
+                    e.forget(d[0]);
+                }
+            }
+            8 => self.v.post(Kind::System, 0, text(d)),
+            10 => {
+                self.v.muted = true;
+                self.held = false;
+                self.state();
+            }
+            11 if d.len() == 2 => {
+                if self.v.source != d[0] {
+                    self.viewer.forget((self.v.source, SCREEN));
+                    self.v.watching = false;
+                }
+                self.v.source = d[0];
+                self.v.viewers = d[1];
+                if d[0] == self.v.me && self.requested {
+                    if self.cap.is_none() {
+                        let motion = self.profile.video.motion;
+                        self.cap = Some(Capture::start(self.screen.clone(), motion));
+                    }
+                } else {
+                    self.cap = None;
+                    if d[0] == self.v.me {
+                        // Not asked for (any more): never record on the server's word.
+                        self.send(vec![11, 0]);
+                    } else if d[0] != 0 {
+                        // Someone else was first. A later "it's you" needs a new click.
+                        self.requested = false;
+                    }
+                }
+            }
+            12 if d.len() > 6 && self.v.room == d[1] => {
+                let source = (d[0], d[2]);
+                let wanted = match d[2] {
+                    SCREEN => self.v.watching && self.v.source == d[0],
+                    _ => {
+                        self.profile.video.receive
+                            && self
+                                .v
+                                .people
+                                .get(&d[0])
+                                .is_some_and(|p| p.state & CAMERA != 0)
+                    }
+                };
+                if wanted {
+                    let seq = u16::from_be_bytes([d[4], d[5]]);
+                    self.viewer.push(source, d[3] & 1 != 0, seq, &d[6..])
+                }
+            }
+            19 if d.len() == 2 => {
+                let p = if d[0] == CAM {
+                    &self.send_cam
+                } else {
+                    &self.send_screen
+                };
+                if let Some(p) = p {
+                    p.key(d[1] != 0)
+                }
+            }
+            22 if d.len() == 1 => {
+                if d[0] == 1 && self.v.transcript != 1 {
+                    self.v.lines.clear();
+                }
+                self.v.transcript = d[0]
+            }
+            23 => {
+                if let Ok((uid, name, start, text)) = serde_json::from_slice(d) {
+                    let line = Line {
+                        uid,
+                        name,
+                        start,
+                        text,
+                    };
+                    // Passages are finished in a different order than begun.
+                    let at = self.v.lines.partition_point(|l| l.start <= line.start);
+                    self.v.lines.insert(at, line);
+                    if self.v.lines.len() > 5000 {
+                        self.v.lines.remove(0);
+                    }
+                }
+            }
+            13 => {
+                if let Ok(r) = serde_json::from_slice(d) {
+                    self.v.rooms = r;
+                }
+            }
+            15 if d.len() > 6 => {
+                let (kind, who) = if d[0] == self.v.me {
+                    (Kind::PrivateTo, d[1])
+                } else {
+                    (Kind::PrivateFrom, d[0])
+                };
+                self.v.post(kind, who, text(&d[6..]));
+                self.v.number(&d[2..6]);
+            }
+            24 if d.first() == Some(&self.number) => {
+                let Some((path, name, size, _)) = self.offered.take() else {
+                    return;
+                };
+                // Without a token the server has already said why not.
+                if let Ok(token) = d[1..].try_into() {
+                    let net = self.net.as_ref();
+                    self.v.upload = net
+                        .and_then(|n| n.transfer(token, size, Job::Upload(path)))
+                        .map(|t| (name, t, 0));
+                }
+            }
+            25 if d.len() > 30 => {
+                let (kind, who) = if d[1] == 0 {
+                    (Kind::Room, d[0])
+                } else if d[0] == self.v.me {
+                    (Kind::PrivateTo, d[1])
+                } else {
+                    (Kind::PrivateFrom, d[0])
+                };
+                let f = Shared {
+                    token: d[6..22].try_into().unwrap(),
+                    size: u64::from_be_bytes(d[22..30].try_into().unwrap()),
+                    name: files::clean_name(&text(&d[30..])),
+                };
+                self.v.post(kind, who, String::new());
+                self.v.number(&d[2..6]);
+                if let Some(m) = self.v.chat.back_mut() {
+                    m.file = Some(f)
+                }
+                let chat = &self.v.chat;
+                let shown = |t: &Token| {
+                    chat.iter()
+                        .any(|m| m.file.as_ref().is_some_and(|f| f.token == *t))
+                };
+                self.v.downloads.retain(|t, _| shown(t));
+            }
+            255 if d.len() == 2 => {
+                self.v.rtt = d[0];
+                self.v.loss = d[1];
+                if let Some(e) = &mut self.engine {
+                    let _ = e.adapt(d[1]);
+                }
+            }
+            _ => (),
+        }
+    }
+    fn tick(&mut self, sys: Option<&sdl2::AudioSubsystem>) {
+        for _ in 0..96 {
+            let Some(m) = self.net.as_mut().and_then(Network::poll) else {
+                break;
+            };
+            self.handle(m, sys);
+        }
+        if let Some(Ok(e)) = self.cap.as_ref().map(|c| c.failed.try_recv()) {
+            self.v.post(Kind::System, 0, format!("Freigabe: {e}"));
+            self.action(Action::Share(false), sys)
+        }
+        if let Some(e) = &mut self.engine {
+            e.extra = self.sound.clone()
+        }
+        self.video();
+        self.send_files();
+        if let (Some(e), Some(sys)) = (&mut self.engine, sys) {
+            let permitted = self
+                .v
+                .people
+                .get(&self.v.me)
+                .is_some_and(|p| p.rights & MUTE == 0);
+            let talk = self.v.ready
+                && permitted
+                && !self.v.muted
+                && !self.v.deaf
+                && !self.v.away
+                && (!e.settings.ptt || self.held);
+            let result = e.step(sys, !self.v.deaf, talk, self.v.testing);
+            self.v.level = e.level;
+            self.v.played = e.played;
+            self.v.rate = e.rate;
+            if e.speaking {
+                self.v.speaking.insert(self.v.me, Instant::now());
+            }
+            match result {
+                Ok(packets) => {
+                    for payload in packets {
+                        let mut msg = vec![2, self.v.room];
+                        msg.extend(self.sequence.to_be_bytes());
+                        msg.extend(payload);
+                        self.sequence = self.sequence.wrapping_add(1);
+                        self.send(msg)
+                    }
+                }
+                Err(e) => {
+                    self.engine = None;
+                    self.v.audio_error = e.to_string();
+                    self.v.muted = true;
+                    self.v.testing = false;
+                    self.state()
+                }
+            }
+        }
+    }
+}
+fn worker(
+    rx: Receiver<Action>,
+    output: Arc<Mutex<View>>,
+    profile: Profile,
+    viewer: Viewer,
+    face: Arc<Slot>,
+) {
+    // SDL would otherwise swallow SIGTERM and Ctrl+C.
+    sdl2::hint::set("SDL_NO_SIGNAL_HANDLERS", "1");
+    let sdl = sdl2::init().ok();
+    let sys = sdl.as_ref().and_then(|s| s.audio().ok());
+    let mut call = Call {
+        net: None,
+        engine: None,
+        cap: None,
+        sound: None,
+        files: VecDeque::new(),
+        offered: None,
+        number: 0,
+        camera: None,
+        face,
+        screen: Arc::default(),
+        live: Arc::new(Mutex::new(profile.video.clone())),
+        send_cam: None,
+        send_screen: None,
+        viewer,
+        preview: false,
+        asked: None,
+        retry: Instant::now(),
+        profile,
+        v: View {
+            muted: true,
+            ..Default::default()
+        },
+        held: false,
+        sequence: 0,
+        requested: false,
+    };
+    call.action(Action::Refresh, sys.as_ref());
+    let mut last = Instant::now();
+    loop {
+        for a in rx.try_iter() {
+            if matches!(a, Action::Stop) {
+                return;
+            }
+            call.action(a, sys.as_ref());
+        }
+        call.tick(sys.as_ref());
+        if last.elapsed() >= Duration::from_millis(32) {
+            *output.lock().unwrap() = call.v.clone();
+            last = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(
+            if call.net.is_some() || call.engine.is_some() || call.preview {
+                2
+            } else {
+                15
+            },
+        ));
+    }
+}

@@ -1,0 +1,35 @@
+# Einstellungen stehen in .env (Vorlage: .env.example).
+services:
+  wyrmchime:
+    build:
+      context: .
+      args:
+        JOBS: "${WYRMCHIME_BAU_JOBS:-2}"
+    image: wyrmchime:local
+    container_name: wyrmchime
+    init: true
+    restart: unless-stopped
+    environment:
+      WYRMCHIME_SPIELRANG: "${WYRMCHIME_SPIELRANG:-0}"
+      WYRMCHIME_RATSRANG: "${WYRMCHIME_RATSRANG:-0}"
+      WYRMCHIME_MITSCHRIFT: "${WYRMCHIME_MITSCHRIFT:-0}"
+      WYRMCHIME_VORSCHAU: "${WYRMCHIME_VORSCHAU:-1}"
+      WYRMCHIME_DATEI_MB: "${WYRMCHIME_DATEI_MB:-100}"
+      WYRMCHIME_DATEIEN_MB: "${WYRMCHIME_DATEIEN_MB:-2000}"
+      GIPHY_API_KEY: "${GIPHY_API_KEY:-}"
+    ports:
+      - "${WYRMCHIME_PORT:-7443}:7443/udp"
+    volumes:
+      # Einladung, Schlüssel, Datenbank, Dateien und Sprachmodell.
+      # Der Ordner muss dem Benutzer 10001 gehören.
+      - "${WYRMCHIME_DATEN:-./daten}:/data"
+    # Schützt die anderen Dienste auf der Maschine.
+    mem_limit: "${WYRMCHIME_RAM:-2g}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

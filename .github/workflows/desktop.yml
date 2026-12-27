@@ -1,0 +1,60 @@
+name: Native apps
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+  desktop:
+    # Gitea hat keine Runner für Windows und macOS.
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev libopus-dev xvfb xauth gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-x gstreamer1.0-plugins-base
+      - if: runner.os == 'macOS'
+        run: brew install opus pkg-config
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+      - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a cargo test --locked --lib virtual_display -- --ignored
+          docker compose config -q
+          docker compose build
+          mkdir -p dist
+          cp target/release/wyrmchime dist/
+          cp assets/icon.png packaging/wyrmchime.desktop dist/
+      - if: runner.os == 'macOS'
+        run: bash packaging/macos.sh
+      - if: runner.os == 'Windows'
+        run: |
+          mkdir dist
+          Copy-Item target/release/wyrmchime.exe dist/Wyrmchime.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wyrmchime-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error

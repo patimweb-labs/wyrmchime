@@ -1,0 +1,79 @@
+name: Deploy wyrmchime
+
+# Bringt den Server auf den Homeserver: überträgt den Quelltext per SSH nach
+# /opt/docker_files/wyrmchime_data, baut dort das Abbild und startet es mit
+# docker compose. Nach außen braucht es nur einen UDP-Port (WYRMCHIME_PORT).
+#
+# Geheimnisse, schon auf Benutzerebene in Gitea hinterlegt:
+#   SSH_HOST, SSH_USERNAME, SSH_PASSWORD
+#
+# Der erste Bau dauert auf der Kiste länger. Danach bleiben die Abhängigkeiten
+# im Zwischenspeicher, solange sich Cargo.lock nicht ändert.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - '.env.example'
+      - '.gitea/workflows/**'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-wyrmchime
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Auf den Homeserver
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Quelltext übertragen
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          source: src,Cargo.toml,Cargo.lock,build.rs,Dockerfile,.dockerignore,docker-compose.yml,.env.example
+          target: /opt/docker_files/wyrmchime_data/neu
+          rm: true
+
+      - name: Bauen und starten
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          password: ${{ secrets.SSH_PASSWORD }}
+          command_timeout: 140m
+          script: |
+            set -eu
+            cd /opt/docker_files/wyrmchime_data
+            # Beim ersten Mal aus der Vorlage, danach zählt die .env hier.
+            if [ ! -f .env ]; then
+              cp neu/.env.example .env
+              chmod 600 .env
+              echo "Neue .env aus der Vorlage angelegt."
+            fi
+            # Die Daten gehören dem Benutzer im Container.
+            if [ ! -d daten ]; then
+              mkdir daten
+              docker run --rm -v "$PWD/daten:/daten" alpine:3 sh -c 'chown 10001:10001 /daten && chmod 700 /daten'
+            fi
+            export WYRMCHIME_DATEN="$PWD/daten"
+            C="docker compose --project-name wyrmchime --env-file .env -f neu/docker-compose.yml"
+            # Erst bauen: schlägt es fehl, läuft der alte Server weiter.
+            $C build
+            $C up -d
+            sleep 6
+            docker ps --filter name=wyrmchime --format '{{.Names}} {{.Status}} {{.Ports}}'
+            echo "--- Protokoll (ohne Einmalcode) ---"
+            docker logs --tail 20 wyrmchime 2>&1 | grep -v WYRMCHIME_ADMIN_CODE || true
+            test "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' wyrmchime)" = "true 0"

@@ -1,0 +1,671 @@
+#[allow(dead_code)]
+mod attach;
+mod icons;
+mod lang;
+mod panels;
+mod react;
+mod session;
+mod stage;
+mod widgets;
+use attach::Fit;
+use crossbeam_channel::Receiver;
+use eframe::egui::*;
+use lang::{server_text, t, tf};
+use session::{Action, Kind, Profile, Session, View};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use widgets::*;
+use wyrmchime::server::{valid_name, Person, MUTE};
+
+const LOGO: &[u8] = include_bytes!("../../assets/icon.png");
+const FULL: (Vec2, Vec2) = (vec2(360., 600.), vec2(1140., 740.));
+const COMPACT: (Vec2, Vec2) = (vec2(360., 240.), vec2(400., 320.));
+
+/// Below this width everything moves into one column.
+const ONE_COLUMN: f32 = 860.;
+
+fn image_data(b: &[u8]) -> ColorImage {
+    let img = image::load_from_memory(b).unwrap().to_rgba8();
+    ColorImage::from_rgba_unmultiplied([img.width() as _, img.height() as _], img.as_raw())
+}
+/// Fills `area` with the picture. `focus` picks the part that survives cropping.
+fn cover(ui: &Ui, texture: &TextureHandle, area: Rect, focus: Vec2) {
+    let p = ui.painter().with_clip_rect(area);
+    let ratio = area.aspect_ratio() / texture.aspect_ratio();
+    let size = vec2(ratio.min(1.), (1. / ratio).min(1.));
+    let from = pos2((1. - size.x) * focus.x, (1. - size.y) * focus.y);
+    p.image(
+        texture.id(),
+        area,
+        Rect::from_min_size(from, size),
+        Color32::WHITE,
+    );
+}
+fn shade(ui: &Ui, area: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(area.left_top(), top);
+    mesh.colored_vertex(area.right_top(), top);
+    mesh.colored_vertex(area.right_bottom(), bottom);
+    mesh.colored_vertex(area.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().with_clip_rect(area).add(mesh);
+}
+pub fn open() -> anyhow::Result<()> {
+    let icon = image::load_from_memory(LOGO)?.to_rgba8();
+    let viewport = ViewportBuilder::default()
+        .with_title("Wyrmchime")
+        .with_app_id("wyrmchime")
+        .with_inner_size(FULL.1)
+        .with_min_inner_size(FULL.0)
+        .with_icon(IconData {
+            width: icon.width(),
+            height: icon.height(),
+            rgba: icon.into_raw(),
+        });
+    eframe::run_native(
+        "Wyrmchime",
+        eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        },
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+/// The one dialog that may be open.
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    None,
+    Audio,
+    Admin,
+    Person(u8),
+    Share,
+    Camera,
+    /// One picture from the chat, large.
+    Picture([u8; 16], u64),
+    Film,
+}
+/// What came back from a system dialog.
+enum Picked {
+    Invite(Option<PathBuf>),
+    /// Something went wrong with a picture.
+    Backgrounds(Option<String>),
+    Saved(Option<String>),
+    Files(Vec<PathBuf>, u8),
+    Target(session::Shared, Option<PathBuf>),
+}
+struct App {
+    profile: Profile,
+    session: Session,
+    v: View,
+    logo: TextureHandle,
+    art: TextureHandle,
+    dialog: Dialog,
+    tab: usize,
+    compact: bool,
+    held: bool,
+    /// Second click needed before someone is banned.
+    armed: bool,
+    op: usize,
+    target: String,
+    code: String,
+    new_room: String,
+    min_rank: usize,
+    draft: String,
+    /// One-column layout: people and rooms instead of the chat.
+    show_rooms: bool,
+    dm: u8,
+    /// Move the cursor to the chat once no dialog holds the focus.
+    focus_chat: bool,
+    toast: String,
+    toast_at: Instant,
+    textures: stage::Textures,
+    /// The picture someone clicked to see it large.
+    focus: Option<wyrmchime::video::viewer::Source>,
+    /// Pictures instead of the chat.
+    theater: bool,
+    /// The transcript instead of the chat.
+    reading: bool,
+    /// Said no to the running transcript.
+    declined: bool,
+    previewing: bool,
+    previews: attach::Previews,
+    picking: react::Picking,
+    /// The video in the player, and the player once it is loaded.
+    film: Option<attach::Film>,
+    /// Dialog to open when the current one has closed.
+    next: Option<Dialog>,
+    thumbs: Vec<(wyrmchime::video::Background, TextureHandle)>,
+    thumb_rx: Option<Receiver<(wyrmchime::video::Background, ColorImage)>>,
+    picker: Option<Receiver<Picked>>,
+}
+impl App {
+    fn new(ctx: &Context) -> Self {
+        style(ctx);
+        let profile = Profile::load();
+        lang::set(&profile.lang);
+        let smooth = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+        Self {
+            session: Session::start(profile.clone()),
+            profile,
+            v: View::default(),
+            logo: ctx.load_texture("Dragon", image_data(LOGO), smooth),
+            art: ctx.load_texture(
+                "Valley",
+                image_data(include_bytes!("../../assets/valley.png")),
+                smooth,
+            ),
+            dialog: Dialog::None,
+            tab: 0,
+            compact: false,
+            held: false,
+            armed: false,
+            op: 0,
+            target: String::new(),
+            code: String::new(),
+            new_room: String::new(),
+            min_rank: 0,
+            draft: String::new(),
+            show_rooms: false,
+            dm: 0,
+            focus_chat: false,
+            toast: String::new(),
+            toast_at: Instant::now(),
+            textures: Default::default(),
+            focus: None,
+            theater: false,
+            reading: false,
+            declined: false,
+            previewing: false,
+            previews: Default::default(),
+            picking: Default::default(),
+            film: None,
+            next: None,
+            thumbs: vec![],
+            thumb_rx: None,
+            picker: None,
+        }
+    }
+    fn say(&mut self, text: impl Into<String>) {
+        self.toast = text.into();
+        self.toast_at = Instant::now();
+    }
+    fn show(&mut self, dialog: Dialog) {
+        self.dialog = dialog;
+        self.tab = 0;
+        self.armed = false;
+        if matches!(dialog, Dialog::Audio | Dialog::Camera) {
+            self.session.act(Action::Refresh)
+        }
+    }
+    fn save(&mut self) {
+        match self.profile.save() {
+            Ok(()) => self.toast.clear(),
+            Err(e) => self.say(tf("Einstellungen nicht gespeichert: {}", &[&e.to_string()])),
+        }
+    }
+    fn send(&self, kind: u8, s: &str) {
+        let mut m = vec![kind];
+        m.extend(s.as_bytes());
+        self.session.act(Action::Send(m))
+    }
+    fn me(&self) -> Person {
+        self.v.people.get(&self.v.me).cloned().unwrap_or_default()
+    }
+    fn connect(&mut self) {
+        self.profile.name = self.profile.name.trim().to_owned();
+        self.profile.server = self.profile.server.trim().to_owned();
+        if self.profile.name.is_empty() {
+            self.say(t("Bitte einen Anzeigenamen eingeben."))
+        } else if valid_name(self.profile.name.as_bytes()).is_none() {
+            self.say(t("Der Name ist zu lang oder enthält unsichtbare Zeichen."))
+        } else if self.profile.server.is_empty() || self.profile.file.is_empty() {
+            self.say(t("Bitte Server und Einladung angeben."))
+        } else {
+            self.save();
+            self.session.act(Action::Connect(self.profile.clone()));
+        }
+    }
+    fn login(&mut self, ui: &mut Ui) {
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0, SIDE);
+        let narrow = full.width() < ONE_COLUMN;
+        let width = if narrow {
+            full.width()
+        } else {
+            (full.width() * 0.42).clamp(400., 500.)
+        };
+        // Picture beside the form, or as a band above it.
+        let left = if narrow {
+            let h = (full.height() - 470.).clamp(100., 240.);
+            Rect::from_min_size(full.min, vec2(full.width(), h))
+        } else {
+            Rect::from_min_max(full.min, pos2(full.right() - width, full.bottom()))
+        };
+        cover(ui, &self.art, left, vec2(0.08, 0.5));
+        shade(
+            ui,
+            Rect::from_min_max(pos2(left.left(), left.center().y), left.max),
+            Color32::TRANSPARENT,
+            Color32::from_rgba_unmultiplied(7, 16, 22, 235),
+        );
+        let p = ui.painter();
+        let corner = left.left_bottom() + if narrow { vec2(-12., 28.) } else { Vec2::ZERO };
+        p.image(
+            self.logo.id(),
+            Rect::from_min_size(corner + vec2(36., -112.), vec2(68., 68.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+        p.text(
+            corner + vec2(120., -90.),
+            Align2::LEFT_CENTER,
+            "Wyrmchime",
+            serif(36.),
+            TEXT,
+        );
+        p.text(
+            corner + vec2(121., -58.),
+            Align2::LEFT_CENTER,
+            t("Sprachchat für deine Spielrunde"),
+            FontId::proportional(15.),
+            TEXT.gamma_multiply(0.85),
+        );
+        let row = if narrow {
+            (width - 48.).min(460.)
+        } else {
+            width - 80.
+        };
+        let origin = if narrow {
+            pos2(full.center().x - row / 2., left.bottom() + 18.)
+        } else {
+            let top = ((full.height() - 500.) * 0.5).max(16.);
+            pos2(left.right() + 40., full.top() + top)
+        };
+        let area = Rect::from_min_size(origin, vec2(row, full.height()));
+        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            ui.set_width(row);
+            ui.label(title("Der Runde beitreten", if narrow { 27. } else { 31. }));
+            let problem = if self.v.connecting {
+                String::new()
+            } else if self.toast.is_empty() {
+                server_text(&self.v.error)
+            } else {
+                self.toast.clone()
+            };
+            // In a small window the space below the buttons may be cut off.
+            if narrow && !problem.is_empty() {
+                callout(ui, icons::CIRCLE_ALERT, RED, &problem);
+            } else {
+                hint(ui, "Du kommst mit ausgeschaltetem Mikrofon in den Raum.");
+            }
+            ui.add_space(12.);
+            let mut enter = false;
+            let mut entry = |ui: &mut Ui, id, icon, label, value: &mut String, ph, w| {
+                hint(ui, label);
+                let r = field(ui, id, icon, value, ph, w, false);
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(3.);
+            };
+            let p = &mut self.profile;
+            entry(
+                ui,
+                "name",
+                icons::USER,
+                "Anzeigename",
+                &mut p.name,
+                "Dein Name",
+                row,
+            );
+            entry(
+                ui,
+                "server",
+                icons::SERVER,
+                "Server",
+                &mut p.server,
+                "name.example:7443",
+                row,
+            );
+            hint(ui, "Einladung");
+            ui.horizontal(|ui| {
+                let r = field(
+                    ui,
+                    "file",
+                    icons::TICKET,
+                    &mut p.file,
+                    "einladung.wc",
+                    row - 48.,
+                    false,
+                );
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui
+                    .add_enabled(
+                        self.picker.is_none(),
+                        icon_btn(icons::FOLDER_OPEN, "Einladung auswählen", Tone::Plain),
+                    )
+                    .clicked()
+                {
+                    self.picker = Some(pick(ui.ctx().clone(), || Picked::Invite(invite_dialog())));
+                }
+            });
+            ui.add_space(8.);
+            if self.v.connecting {
+                if ui
+                    .add(btn(icons::X, "Verbindung abbrechen", Tone::Plain).width(row))
+                    .clicked()
+                {
+                    self.session.act(Action::Leave)
+                }
+                ui.horizontal(|ui| {
+                    ui.add(Spinner::new().size(16.).color(GOLD));
+                    hint(ui, "Verbinde …");
+                });
+            } else if ui
+                .add(btn(icons::LOG_IN, "Verbinden", Tone::Primary).width(row))
+                .clicked()
+                || enter
+            {
+                self.connect()
+            }
+            ui.horizontal(|ui| {
+                let half = (row - 8.) / 2.;
+                if ui
+                    .add(btn(icons::SETTINGS_2, "Einstellungen", Tone::Plain).width(half))
+                    .clicked()
+                {
+                    self.show(Dialog::Audio)
+                }
+                self.language(ui, half);
+            });
+            if !narrow && !problem.is_empty() {
+                ui.add_space(4.);
+                callout(ui, icons::CIRCLE_ALERT, RED, &problem);
+            }
+        });
+    }
+    fn toggle(&mut self, ctx: &Context) {
+        self.compact = !self.compact;
+        self.session.act(Action::Test(false));
+        self.dialog = Dialog::None;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        let (min, size) = if self.compact { COMPACT } else { FULL };
+        // A small window is only useful while it stays in sight.
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.compact {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        }));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(min));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    }
+    fn ptt(&mut self, ui: &mut Ui, wide: bool) {
+        let active = !self.v.muted && !self.v.deaf && !self.v.away;
+        let mut held = false;
+        if self.profile.settings.ptt && active {
+            let tone = if self.held { Tone::On } else { Tone::Plain };
+            let r = ui
+                .add(btn(
+                    icons::RADIO,
+                    if wide { "Halten: F8" } else { "F8" },
+                    tone,
+                ))
+                .on_hover_text(t("Zum Sprechen gedrückt halten"));
+            held =
+                ui.input(|i| i.focused && (i.key_down(Key::F8) || r.is_pointer_button_down_on()));
+        }
+        if held != self.held {
+            self.held = held;
+            self.session.act(Action::Hold(held));
+        }
+    }
+    /// Microphone, sound and push-to-talk. Shared by both window sizes.
+    fn voice_buttons(&mut self, ui: &mut Ui, wide: bool, named: bool) {
+        let locked = self.me().rights & MUTE != 0;
+        let (icon, label, tone) = if locked {
+            (icons::MIC_OFF, "Gesperrt", Tone::Off)
+        } else if self.v.muted {
+            (icons::MIC_OFF, "Mikro aus", Tone::Off)
+        } else {
+            (icons::MIC, "Mikro an", Tone::On)
+        };
+        let button = if named {
+            btn(icon, label, tone)
+        } else {
+            icon_btn(icon, label, tone)
+        };
+        let mic = ui.add_enabled(!locked, button);
+        if mic
+            .on_disabled_hover_text(t("Ein Moderator hat dein Mikrofon gesperrt."))
+            .clicked()
+        {
+            self.session.act(Action::Mute)
+        }
+        let (icon, label, tone) = if self.v.deaf {
+            (icons::HEADPHONE_OFF, "Ton aus", Tone::Off)
+        } else {
+            (icons::HEADPHONES, "Ton an", Tone::Plain)
+        };
+        let button = if named {
+            btn(icon, label, tone)
+        } else {
+            icon_btn(icon, label, tone)
+        };
+        if ui.add(button).clicked() {
+            self.session.act(Action::Deaf)
+        }
+        self.ptt(ui, wide);
+    }
+    fn mini(&mut self, ui: &mut Ui) {
+        if self.has_stage() {
+            CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| self.mini_stage(ui));
+            return;
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(SIDE).inner_margin(14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.image((self.logo.id(), vec2(36., 36.)));
+                    let (r, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width() - 48., 40.), Sense::hover());
+                    line(
+                        ui.painter(),
+                        r.left_top() + vec2(0., 12.),
+                        r.width(),
+                        &self.room_name(),
+                        serif(20.),
+                        TEXT,
+                    );
+                    line(
+                        ui.painter(),
+                        r.left_top() + vec2(0., 31.),
+                        r.width(),
+                        &format!("{} · {} ms", people(self.v.people.len()), self.v.rtt),
+                        FontId::proportional(12.),
+                        DIM,
+                    );
+                    if ui
+                        .add(icon_btn(icons::MAXIMIZE_2, "Großes Fenster", Tone::Ghost))
+                        .clicked()
+                    {
+                        self.toggle(ui.ctx());
+                    }
+                });
+                ui.add_space(2.);
+                let h = (ui.available_height() - 66.).max(30.);
+                ScrollArea::vertical()
+                    .max_height(h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        for (&id, p) in &self.v.people {
+                            self.person_row(ui, id, p, true);
+                        }
+                    });
+                meter(ui, self.v.level, 4.);
+                ui.add_space(2.);
+                ui.horizontal(|ui| self.mini_buttons(ui));
+            });
+    }
+    fn room_name(&self) -> String {
+        self.v
+            .rooms
+            .get(&self.v.room)
+            .map(|r| shown_room(self.v.room, r))
+            .unwrap_or_default()
+    }
+    /// Choice of language. Takes effect at once.
+    fn language(&mut self, ui: &mut Ui, width: f32) {
+        let mut chosen = self.profile.lang.clone();
+        ui.allocate_ui(vec2(width, 40.), |ui| {
+            ui.set_width(width);
+            choice(ui, "language", lang::name(&chosen), |ui| {
+                ui.selectable_value(&mut chosen, String::new(), lang::name(""));
+                for (code, name) in lang::ALL {
+                    ui.selectable_value(&mut chosen, code.to_owned(), name);
+                }
+            });
+        });
+        if chosen != self.profile.lang {
+            lang::set(&chosen);
+            self.profile.lang = chosen;
+            self.save()
+        }
+    }
+    fn active(&self, id: u8) -> bool {
+        self.v
+            .speaking
+            .get(&id)
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+    }
+}
+fn people(n: usize) -> String {
+    // Languages with several plural forms get along with a colon.
+    if n == 1 {
+        t("1 Person").into()
+    } else {
+        tf("{} Personen", &[&n.to_string()])
+    }
+}
+/// The built-in rooms have names in every language, own rooms keep theirs.
+fn shown_room(id: u8, r: &wyrmchime::server::Room) -> String {
+    if id <= 3 {
+        t(&r.name).to_owned()
+    } else {
+        r.name.clone()
+    }
+}
+/// System dialogs block, so they get their own thread and the window stays
+/// alive. macOS allows them on the main thread only.
+fn pick(ctx: Context, dialog: impl FnOnce() -> Picked + Send + 'static) -> Receiver<Picked> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    if cfg!(target_os = "macos") {
+        let _ = tx.send(dialog());
+    } else {
+        std::thread::spawn(move || {
+            let _ = tx.send(dialog());
+            ctx.request_repaint();
+        });
+    }
+    rx
+}
+fn invite_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(t("Einladung auswählen"))
+        .add_filter(t("Einladung"), &["wc"])
+        .pick_file()
+}
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let next = self.session.view.lock().unwrap().clone();
+        if let Some(choice) = self.picker.as_ref().map(|rx| rx.try_recv()) {
+            match choice {
+                Ok(done) => {
+                    self.picker = None;
+                    match done {
+                        Picked::Invite(Some(path)) => {
+                            self.profile.file = path.display().to_string()
+                        }
+                        Picked::Invite(None) => (),
+                        Picked::Backgrounds(e) => {
+                            self.thumb_rx = None;
+                            if let Some(e) = e {
+                                self.say(server_text(&e))
+                            }
+                        }
+                        Picked::Saved(Some(e)) => self.say(tf("Nicht gespeichert: {}", &[&e])),
+                        Picked::Saved(None) | Picked::Target(_, None) => (),
+                        Picked::Files(f, to) => self.session.act(Action::Files(f, to)),
+                        Picked::Target(f, Some(to)) => self.session.act(Action::Save(f, to)),
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.picker = None,
+                Err(_) => (),
+            }
+        }
+        if self.v.room != next.room {
+            self.dm = 0;
+            self.draft.clear();
+            self.dialog = Dialog::None;
+            self.focus = None;
+            self.reading = false;
+        }
+        if next.transcript != 1 {
+            self.declined = false;
+        }
+        if next.transcript == 3 {
+            self.reading = false;
+        }
+        if self.v.ready != next.ready {
+            self.toast.clear();
+            if !next.ready && self.compact {
+                self.toggle(ui.ctx());
+            }
+        }
+        if next.notices != self.v.notices && next.notices != 0 {
+            if let Some(m) = next.chat.iter().rev().find(|m| m.kind == Kind::System) {
+                self.say(server_text(&m.text));
+            }
+        }
+        if self.dm != 0
+            && self.v.people.get(&self.dm).map(|p| p.uid)
+                != next.people.get(&self.dm).map(|p| p.uid)
+        {
+            self.dm = 0;
+            self.draft.clear();
+            self.say(t("Die Person hat den Raum verlassen."));
+        }
+        self.v = next;
+        let preview = self.dialog == Dialog::Camera
+            || self.dialog == Dialog::Share && self.profile.video.overlay.on;
+        if preview != self.previewing {
+            self.previewing = preview;
+            self.session.act(Action::Preview(preview));
+        }
+        if self.theater && (!self.has_stage() || ui.input(|i| i.key_pressed(Key::Escape))) {
+            self.theater = false;
+        }
+        if ui.input(|i| i.key_pressed(Key::F11)) {
+            let on = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(
+            if self.v.ready || self.dialog == Dialog::Audio {
+                32
+            } else {
+                100
+            },
+        ));
+        if !self.v.ready {
+            self.login(ui)
+        } else if self.compact {
+            self.mini(ui)
+        } else {
+            self.meeting(ui)
+        }
+        self.dialogs(ui);
+    }
+}

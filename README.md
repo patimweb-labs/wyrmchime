@@ -1,0 +1,141 @@
+# Wyrmchime
+
+Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopclient stecken in einem Rust-Programm für Windows, macOS und Linux. Der Server braucht nur einen einzigen UDP-Port und nimmt bis zu 64 Verbindungen an.
+
+![Raum mit Kameras und Chat](docs/main.png)
+
+| Beitreten | Bildschirm teilen | Kompakt |
+| --- | --- | --- |
+| ![Beitreten](docs/login.png) | ![Bildschirm teilen](docs/share.png) | ![Kompakt](docs/compact.png) |
+
+- **Sprache:** Räume mit Rollen, Echofilter, einstellbaren Mikrofonfiltern und Lautstärke pro Person.
+- **Video:** Webcams und Bildschirmfreigabe als H.264. Wer nicht zuschaut, bekommt auch keine Daten. Auf Wunsch sitzt die eigene Kamera wie im Stream in einer Ecke der Freigabe.
+- **Hintergründe:** unscharf, eigene Bilder oder freigestellt. Gerechnet wird auf dem eigenen Rechner.
+- **Chat:** Raum- und Direktnachrichten, Dateien, Bilder, GIFs, Videos (MP4 mit H.264), Vorschau für Links, Emojis, Reaktionen und Effekte.
+- **Mitschrift mit Namen:** Das Sprachmodell läuft auf dem Server. Jede Stimme kommt einzeln an, deshalb steht der richtige Name an jeder Zeile. Mitgeschrieben wird nur, wer zustimmt.
+- **Sprachen:** Deutsch, Englisch, Französisch, Spanisch, Italienisch, Portugiesisch, Niederländisch, Polnisch, Tschechisch, Rumänisch, Schwedisch und Ukrainisch.
+- **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
+
+## Bauen
+
+Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. Beim ersten Bau lädt `sherpa-onnx-sys` seine fertige Laufzeit von GitHub. NASM ist freiwillig und macht die Videokodierung schneller.
+
+- **Linux:** SDL2 und Opus als Bibliothek. Debian/Ubuntu: `libsdl2-dev libopus-dev`. Für die Bildschirmfreigabe zusätzlich GStreamer (`gst-launch-1.0`) mit den Base- und Good-Plugins, unter Wayland auch mit dem PipeWire-Plugin.
+- **macOS:** `brew install opus pkg-config`. `bash packaging/macos.sh` erzeugt nach dem Release-Build ein lokal signiertes App-Paket.
+- **Windows:** MSVC Build Tools mit Windows SDK.
+
+```bash
+./build.sh build --release        # Linux und macOS
+cargo build --release --locked    # Windows
+```
+
+`build.sh` findet unter Linux auch Opus und SDL2 ohne Entwicklungspakete. Nur der Server ohne Fenster: `cargo build --release --no-default-features --features transcript --locked`. Ohne `--features transcript` fehlt auch die Mitschrift.
+
+## Server starten
+
+```bash
+wyrmchime server 0.0.0.0:7443 einladung.wc
+```
+
+Oder im Container:
+
+```bash
+cp .env.example .env
+mkdir daten && sudo chown 10001:10001 daten
+docker compose up -d --build
+docker compose cp wyrmchime:/data/einladung.wc .
+```
+
+Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflows/deploy.yml` den Server auf den eigenen Rechner nach `/opt/docker_files/wyrmchime_data`. Die `.env` dort bleibt unverändert.
+
+1. Beim ersten Start entstehen die Einladung `einladung.wc`, der private Schlüssel `einladung.wc.key` und die Datenbank `einladung.wc.sqlite3`. Nur die Einladung wird verteilt, und zwar über einen vertraulichen Kanal.
+2. UDP 7443 zum Server weiterleiten.
+3. Im Protokoll steht `WYRMCHIME_ADMIN_CODE=WC-…`. Im Client über das Schild-Symbol unter **Einmalcode** einlösen. Danach bist du Inhaber und der Code ist verbraucht.
+
+| Variable | Wirkung |
+| --- | --- |
+| `WYRMCHIME_SPIELRANG`, `WYRMCHIME_RATSRANG` | Mindestrolle für Spielrunde und Ratssaal: 0 Gast, 1 Mitglied, 2 Moderator, 3 Admin, 4 Inhaber |
+| `WYRMCHIME_MITSCHRIFT` | `1` bietet die Mitschrift an. Beim ersten Start werden etwa 670 MB Modell geladen und geprüft. Braucht gut 1 GB Arbeitsspeicher |
+| `WYRMCHIME_MODELL` | Ordner mit dem Modell, sonst `modell` neben der Einladung |
+| `WYRMCHIME_VORSCHAU` | `0` schaltet die Vorschau für Links aus |
+| `GIPHY_API_KEY` | Schlüssel für die GIF-Suche. Ohne ihn fehlt der Reiter |
+| `WYRMCHIME_DATEI_MB`, `WYRMCHIME_DATEIEN_MB` | Größte Datei (100) und Platz für alle zusammen (2000). `0` bei der ersten schaltet Dateien aus |
+| `WYRMCHIME_RAM`, `WYRMCHIME_BAU_JOBS` | Grenzen für Speicher und Bau (nur Docker Compose) |
+| `WYRMCHIME_PORT` | Nach außen sichtbarer Port (nur Docker Compose) |
+| `WYRMCHIME_PROFILE` | Ordner für die Einstellungen des Clients |
+| `WYRMCHIME_IDENTITY` | Datei mit dem Geräteschlüssel des Clients |
+
+## Client
+
+`wyrmchime` ohne Argumente öffnet das Fenster. Name, Server und Einladung angeben, dann **Verbinden**. Das Mikrofon ist beim Beitritt aus. Ein Klick auf einen Namen öffnet Lautstärke, Direktnachricht und, je nach Rolle, die Moderation. Push-to-Talk liegt auf F8 und wirkt nur im aktiven Fenster.
+
+Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter Wayland nur über die Büroklammer). Links auf YouTube, Vimeo, Twitch und andere öffnen sich auf der jeweiligen Plattform. Eigene Hintergründe liegen in `~/.wyrmchime/hintergruende`.
+
+## Sicherheit
+
+**Was geschützt ist**
+
+- QUIC mit TLS 1.3 und verpflichtendem hybriden Schlüsselaustausch X25519MLKEM768. Der Client vertraut nur dem Zertifikat aus der Einladung.
+- Zugang braucht den 32-Byte-Schlüssel der Einladung. Jedes Gerät weist sich mit einem Ed25519-Schlüssel aus, dessen Signatur an die jeweilige TLS-Verbindung gebunden ist.
+- Rechte prüft allein der Server. Niemand kann Personen mit gleicher oder höherer Rolle verwalten.
+- Quelladressen werden vor dem Handshake bestätigt. Offene Handshakes, Nachrichten, Sprache und Bilder sind pro Verbindung begrenzt, ebenso gleichzeitige Verbindungen pro Identität (3).
+- Namen mit unsichtbaren oder die Schreibrichtung ändernden Zeichen werden abgelehnt. Im Chat steht die vom Server vergebene Nutzer-ID neben dem Namen.
+- Dateien erreichen nur die Personen, die auch die Nachricht sehen. Sie werden nach einem Tag und bei jedem Neustart gelöscht.
+- Vorschauen und GIFs holt der Server. Fremde Seiten sehen daher nie die Adresse eines Mitglieds, und der Server ruft nur öffentliche IPv4-Adressen auf, nie das eigene Netz.
+- Eine Bildschirmfreigabe beginnt nur nach eigenem Klick und Zuschauen nur nach eigener Zustimmung.
+
+**Was nicht geschützt ist**
+
+- Es gibt keine Ende-zu-Ende-Verschlüsselung. Wer den Server betreibt, kann Sprache, Bilder, Dateien und auch Direktnachrichten mitlesen.
+- Dateien werden nicht auf Schadsoftware geprüft.
+- Die Mitschrift bleibt im Arbeitsspeicher des Servers, aber alle im Raum können sie bei sich speichern.
+- Anzeigenamen sind frei wählbar. Im Zweifel zählt die Nutzer-ID.
+- Eine Sperre gilt für die Geräteidentität. Wer die Einladung noch hat, kann mit einem neuen Schlüssel als Gast wiederkommen. Für einen harten Schnitt den Server mit neuem Dateinamen starten und neu einladen. Rollen und Räume beginnen dann von vorn.
+- Ein Gerät benutzt auf allen Servern denselben Schlüssel und ist dort wiedererkennbar.
+- Unter Windows bestimmen die Rechte des Ordners, wer Einladung und Schlüssel lesen darf.
+
+## Prüfen
+
+```bash
+./build.sh test
+./build.sh clippy --all-targets
+cargo audit
+```
+
+Die Tests starten einen echten Server auf Loopback und prüfen unter anderem Rollen, Raumtrennung, Direktnachrichten, Freigaben, Sperren und einen vollen Raum. Zwei weitere Tests brauchen eine künstliche Umgebung:
+
+```bash
+xvfb-run -a env -u WAYLAND_DISPLAY ./build.sh test --lib virtual_display -- --ignored
+SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
+```
+
+## Aufbau
+
+| Pfad | Aufgabe |
+| --- | --- |
+| `src/server.rs` | Räume, Rollen und Verteilung |
+| `src/net/` | QUIC-Transport, Anmeldung, Identitäten und Datenbank |
+| `src/audio/` | Geräte, Opus, Jitterpuffer und Echofilter (AEC3) |
+| `src/video/` | Kamera, H.264, Hintergründe und Videoplayer |
+| `src/screen.rs` | Bildschirmaufnahme mit angepasster Bildrate |
+| `src/transcript.rs` | Mitschrift auf dem Server |
+| `src/web.rs` | Linkvorschau und GIPHY |
+| `src/desktop/` | Fenster, Bedienelemente und Sitzung |
+
+Die Oberfläche passt sich an: Unter 860 px Breite wechselt sie in ein einspaltiges Layout, ab 360 px ist sie nutzbar.
+
+Noch offen: mobile Apps, automatische Wiederverbindung, IPv6, globales Push-to-Talk, Hardware-Kodierung für Video und signierte Pakete.
+
+## Fremde Bestandteile
+
+- Schriften und Symbole: [Inter](assets/Inter-LICENSE.txt), [Caladea](assets/Caladea-LICENSE.txt), [Noto Color Emoji](assets/NotoColorEmoji-LICENSE.txt) (OFL 1.1) und [Lucide](assets/Lucide-LICENSE.txt).
+- Freistellen der Person: [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (`assets/person.onnx`, GPL-3.0).
+- Mitschrift: Phonon 2.5 von Fermion Research auf Grundlage von NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0). Das Modell wird geladen, nicht mitgeliefert.
+- GIFs: Powered by GIPHY. Es gelten die Bedingungen von GIPHY für den eigenen Schlüssel.
+- Im Bild oben: *Big Buck Bunny*, © Blender Foundation, CC-BY 3.0.
+
+## Lizenz
+
+Copyright © 2026 Patrick Weppelmann.
+
+Wyrmchime ist freie Software unter der **GNU General Public License, Version 3** ([LICENSE](LICENSE)). Wer eine veränderte Fassung weitergibt, muss deren Quelltext unter derselben Lizenz offenlegen. Das Programm kommt ohne jede Gewährleistung.

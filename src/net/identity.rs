@@ -1,0 +1,146 @@
+// Device identities, server-local numeric IDs and durable access records.
+// All policy decisions other than initial owner enrollment are in server.rs.
+use super::*;
+use ring::{
+    rand::SystemRandom,
+    signature::{self, Ed25519KeyPair, KeyPair},
+};
+use rusqlite::{Connection as Db, TransactionBehavior};
+use std::path::PathBuf;
+struct Store {
+    db: Db,
+    bootstrap: Option<String>,
+}
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+pub fn init(file: &str) -> Result<()> {
+    let path = format!("{file}.sqlite3");
+    if !std::path::Path::new(&path).exists() {
+        super::save(&path, &[])?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    let db = Db::open(path)?;
+    db.execute_batch("PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE, rights INTEGER NOT NULL DEFAULT 0);
+ CREATE UNIQUE INDEX IF NOT EXISTS one_owner ON users(rights) WHERE rights=4;")?;
+    let has_owner: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE rights=4)",
+        [],
+        |r| r.get(0),
+    )?;
+    let bootstrap = if has_owner {
+        None
+    } else {
+        let mut raw = [0; 24];
+        getrandom::getrandom(&mut raw).map_err(|_| anyhow::anyhow!("RNG"))?;
+        let code = format!("WC-{}", hex::encode(raw));
+        eprintln!("WYRMCHIME_ADMIN_CODE={code}");
+        Some(code)
+    };
+    ensure!(STORE.set(Mutex::new(Store { db, bootstrap })).is_ok());
+    Ok(())
+}
+fn store() -> std::sync::MutexGuard<'static, Store> {
+    STORE.get().unwrap().lock().unwrap()
+}
+fn key_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("WYRMCHIME_IDENTITY") {
+        return Ok(path.into());
+    }
+    let path = PathBuf::from(
+        std::env::var_os(if cfg!(windows) { "APPDATA" } else { "HOME" })
+            .ok_or_else(|| anyhow::anyhow!("WYRMCHIME_IDENTITY fehlt"))?,
+    )
+    .join(".wyrmchime");
+    fs::create_dir_all(&path)?;
+    Ok(path.join("device.key"))
+}
+pub fn proof(binding: &[u8], path: Option<PathBuf>) -> Result<Vec<u8>> {
+    let path = match path {
+        Some(p) => p,
+        None => key_path()?,
+    };
+    if !path.exists() {
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("key generation"))?;
+        super::save(
+            path.to_str().ok_or_else(|| anyhow::anyhow!("path"))?,
+            key.as_ref(),
+        )?;
+    }
+    let key = Ed25519KeyPair::from_pkcs8(&fs::read(path)?)
+        .map_err(|_| anyhow::anyhow!("device.key ungültig"))?;
+    let mut msg = key.public_key().as_ref().to_vec();
+    msg.extend_from_slice(key.sign(binding).as_ref());
+    Ok(msg)
+}
+pub fn verify(binding: &[u8], proof: &[u8; 96]) -> Result<i64> {
+    let key = &proof[..32];
+    signature::UnparsedPublicKey::new(&signature::ED25519, key)
+        .verify(binding, &proof[32..])
+        .map_err(|_| anyhow::anyhow!("identity"))?;
+    let s = store();
+    s.db.execute("INSERT OR IGNORE INTO users(key) VALUES(?1)", [key])?;
+    Ok(s.db.query_row("SELECT id FROM users WHERE key=?1", [key], |r| r.get(0))?)
+}
+pub fn acl(uid: i64) -> i32 {
+    store()
+        .db
+        .query_row("SELECT rights FROM users WHERE id=?1", [uid], |r| r.get(0))
+        .unwrap_or(-1)
+}
+pub fn change(uid: i64, old: i32, new: i32) -> i32 {
+    if old == 4 || new % 8 > 3 || !(0..512).contains(&new) {
+        return 0;
+    }
+    store()
+        .db
+        .execute(
+            "UPDATE users SET rights=?1 WHERE id=?2 AND rights=?3",
+            rusqlite::params![new, uid, old],
+        )
+        .unwrap_or(0) as i32
+}
+pub fn claim(uid: i64, supplied: &[u8]) -> i32 {
+    let mut s = store();
+    let Some(code) = s.bootstrap.as_ref() else {
+        return 0;
+    };
+    if !bool::from(code.as_bytes().ct_eq(supplied)) {
+        return 0;
+    }
+    let Ok(tx) =
+        s.db.transaction_with_behavior(TransactionBehavior::Immediate)
+    else {
+        return 0;
+    };
+    if tx.execute("UPDATE users SET rights=4 WHERE id=? AND NOT EXISTS(SELECT 1 FROM users WHERE rights=4)",[uid]).ok()!=Some(1)||tx.commit().is_err(){return 0}
+    s.bootstrap = None;
+    eprintln!("Wyrmchime · Serverinhaber #{uid} registriert. Einmalcode verbraucht.");
+    1
+}
+
+pub fn rooms() -> Result<Vec<(u8, String, i32)>> {
+    let s = store();
+    s.db.execute_batch("CREATE TABLE IF NOT EXISTS rooms(id INTEGER PRIMARY KEY, label TEXT UNIQUE, rank INTEGER NOT NULL)")?;
+    let mut q =
+        s.db.prepare("SELECT id,label,rank FROM rooms ORDER BY id")?;
+    let rows = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+pub fn room_save(id: u8, label: &str, rank: i32) -> Result<()> {
+    store().db.execute(
+        "INSERT INTO rooms VALUES(?1,?2,?3)",
+        rusqlite::params![id, label, rank],
+    )?;
+    Ok(())
+}
+pub fn room_delete(id: u8) -> Result<()> {
+    store().db.execute("DELETE FROM rooms WHERE id=?1", [id])?;
+    Ok(())
+}

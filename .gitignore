@@ -1,0 +1,10 @@
+/target/
+/dist/
+/daten/
+.env
+*.wc
+*.key
+*.sqlite3*
+*.dateien/
+*.log
+.DS_Store
