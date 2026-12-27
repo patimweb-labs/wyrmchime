@@ -41,6 +41,8 @@ pub struct Profile {
     pub lang: String,
     /// One of `theme::ALL`, empty for the first.
     pub theme: String,
+    /// Look for new versions now and then.
+    pub updates: bool,
     /// Always the pointer of the system.
     pub plain_pointer: bool,
 }
@@ -57,6 +59,7 @@ impl Default for Profile {
             video: video::Settings::default(),
             lang: String::new(),
             theme: String::new(),
+            updates: true,
             plain_pointer: false,
         }
     }

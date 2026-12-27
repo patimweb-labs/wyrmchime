@@ -20,6 +20,7 @@ use theme::{look, round, Tone};
 use widgets::*;
 use wyrmchime::keys;
 use wyrmchime::server::{valid_name, Person, LOBBY, MUTE};
+use wyrmchime::update::{self, State, Updater};
 
 const LOGO: &[u8] = include_bytes!("../../assets/icon.png");
 const FULL: (Vec2, Vec2) = (vec2(360., 600.), vec2(1140., 740.));
@@ -119,6 +120,11 @@ struct App {
     logo: TextureHandle,
     art: TextureHandle,
     pointers: theme::Pointers,
+    updater: Updater,
+    /// When to look for a new version again.
+    search_at: Instant,
+    /// Version whose note was closed.
+    later: String,
     dialog: Dialog,
     tab: usize,
     compact: bool,
@@ -165,6 +171,7 @@ struct App {
 }
 impl App {
     fn new(ctx: &Context) -> Self {
+        update::tidy();
         let profile = Profile::load();
         theme::set(&profile.theme);
         style(ctx);
@@ -177,6 +184,9 @@ impl App {
             logo,
             art,
             pointers: Default::default(),
+            updater: Default::default(),
+            search_at: Instant::now(),
+            later: String::new(),
             dialog: Dialog::None,
             tab: 0,
             compact: false,
@@ -663,6 +673,107 @@ impl App {
             self.save()
         }
     }
+    fn search_update(&mut self, ctx: &Context, quiet: bool) {
+        self.search_at = Instant::now() + Duration::from_secs(6 * 3600);
+        let ctx = ctx.clone();
+        self.updater.search(quiet, move || ctx.request_repaint());
+    }
+    /// Note at the top of the window. Also there when the server refuses this
+    /// version, because it does not depend on a connection.
+    fn updates(&mut self, ctx: &Context) {
+        if self.profile.updates && Instant::now() >= self.search_at {
+            self.search_update(ctx, true)
+        }
+        let state = self.updater.state();
+        let (icon, color, text) = match &state {
+            State::Found(v) if *v != self.later => {
+                (icons::DOWNLOAD, look().gold, tf("Version {} ist da", &[v]))
+            }
+            State::Loading(p) => {
+                let p = p.to_string();
+                (
+                    icons::DOWNLOAD,
+                    look().gold,
+                    tf("Update wird geladen: {} %", &[&p]),
+                )
+            }
+            State::Ready => (
+                icons::CHECK,
+                look().mint,
+                t("Update installiert").to_owned(),
+            ),
+            State::Failed(e) if *e != self.later => {
+                (icons::CIRCLE_ALERT, look().red, server_text(e))
+            }
+            _ => return,
+        };
+        if self.compact || self.dialog != Dialog::None {
+            return;
+        }
+        let width = (ctx.content_rect().width() - 24.).min(560.);
+        Area::new(Id::unique("update"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_TOP, vec2(0., 12.))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(look().side)
+                    .stroke(Stroke::new(1., color))
+                    .corner_radius(round(11))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 28.);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.update_buttons(ui, &state);
+                            let (r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 40.),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter();
+                            symbol(p, r.left_center() + vec2(9., 0.), icon, 18., color);
+                            let at = r.left_center() + vec2(28., 0.);
+                            let font = FontId::proportional(14.);
+                            line(p, at, r.width() - 28., &text, font, look().text);
+                            ui.interact(r, ui.scope_id().with("text"), Sense::hover())
+                                .on_hover_text(text);
+                        });
+                    });
+            });
+    }
+    fn update_buttons(&mut self, ui: &mut Ui, state: &State) {
+        let key = match state {
+            State::Found(v) => v.clone(),
+            State::Failed(e) => e.clone(),
+            _ => String::new(),
+        };
+        if !key.is_empty() && ui.add(icon_btn(icons::X, "Später", Tone::Ghost)).clicked() {
+            self.later = key;
+        }
+        match state {
+            State::Found(_) => {
+                let b = btn(icons::DOWNLOAD, "Jetzt aktualisieren", Tone::Primary);
+                if ui.add(b).clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.updater.install(move || ctx.request_repaint());
+                }
+            }
+            State::Ready => {
+                let b = btn(icons::REFRESH_CW, "Neu starten", Tone::Primary);
+                if ui.add(b).clicked() {
+                    match self.updater.restart() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+                        Err(e) => self.say(e.to_string()),
+                    }
+                }
+            }
+            State::Failed(_) => {
+                let b = btn(icons::EXTERNAL_LINK, "Download-Seite", Tone::Plain);
+                if ui.add(b).clicked() {
+                    ui.ctx().open_url(OpenUrl::new_tab(update::PAGE));
+                }
+            }
+            _ => (),
+        }
+    }
     /// Every theme shows itself in its own colours and font.
     fn themes(&mut self, ui: &mut Ui) {
         let mut chosen = None;
@@ -787,6 +898,11 @@ impl eframe::App for App {
             self.draft.clear();
             self.say(t("Die Person hat den Raum verlassen."));
         }
+        // Perhaps there is a version by now that fits the server.
+        if next.error != self.v.error && next.error.contains("verschiedene Versionen") {
+            self.later.clear();
+            self.search_update(ui.ctx(), true);
+        }
         self.v = next;
         let preview = self.dialog == Dialog::Camera
             || self.dialog == Dialog::Share && self.profile.video.overlay.on;
@@ -816,6 +932,7 @@ impl eframe::App for App {
             self.meeting(ui)
         }
         self.dialogs(ui);
+        self.updates(ui.ctx());
         if !self.profile.plain_pointer {
             self.pointers.apply(ui.ctx());
         }

@@ -11,5 +11,7 @@ for size in 16 32 128 256 512;do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Wyrmchime.icns"
 cp packaging/Info.plist "$app/Contents/"
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
 codesign --force --deep --sign - "$app"
 ditto -c -k --keepParent "$app" dist/Wyrmchime-macOS.zip

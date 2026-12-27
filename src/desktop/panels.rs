@@ -1258,11 +1258,33 @@ impl App {
                 {
                     self.next = Some(Dialog::Camera)
                 }
-                ui.add_space(8.);
-                hint(
+                switch(
                     ui,
-                    concat!("Wyrmchime ", env!("CARGO_PKG_VERSION"), " · GPL-3.0"),
+                    &mut self.profile.updates,
+                    "Automatisch nach Updates suchen",
                 );
+                let state = self.updater.state();
+                ui.horizontal(|ui| match &state {
+                    State::Found(_) | State::Ready => self.update_buttons(ui, &state),
+                    _ => {
+                        let b = btn(icons::REFRESH_CW, "Nach Updates suchen", Tone::Plain);
+                        if ui.add_enabled(state != State::Searching, b).clicked() {
+                            self.later.clear();
+                            self.search_update(ui.ctx(), false);
+                        }
+                    }
+                });
+                let news = match &state {
+                    State::Current => t("Du hast die neueste Version.").to_owned(),
+                    State::Found(v) => tf("Version {} ist da", &[v]),
+                    State::Loading(p) => tf("Update wird geladen: {} %", &[&p.to_string()]),
+                    State::Failed(e) => server_text(e),
+                    _ => String::new(),
+                };
+                if !news.is_empty() {
+                    hint(ui, &news);
+                }
+                hint(ui, &format!("Wyrmchime {} · GPL-3.0", update::VERSION));
             }
         }
         if let Some(on) = record {

@@ -30,7 +30,7 @@ Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. 
 cargo build --release --locked    # Windows
 ```
 
-Ein Tag wie `v0.2.0`, passend zur Version in `Cargo.toml`, lässt GitHub Actions die Clients für Windows, macOS und Linux bauen, prüfen und als Release bereitstellen.
+Ein Tag wie `v0.2.0`, passend zur Version in `Cargo.toml`, lässt GitHub Actions die Clients für Windows, macOS und Linux bauen, prüfen und als Release bereitstellen. Die App meldet neue Versionen und tauscht sich auf Knopfdruck selbst aus. Dafür fragt sie beim Start und alle sechs Stunden bei GitHub nach, abschaltbar unter **Allgemein**. Installiert wird nur, was mit dem Schlüssel des Projekts signiert ist (`packaging/updateliste.sh`).
 
 `build.sh` findet unter Linux auch Opus und SDL2 ohne Entwicklungspakete. Nur der Server ohne Fenster: `cargo build --release --no-default-features --features transcript --locked`. Ohne `--features transcript` fehlt auch die Mitschrift.
 
@@ -125,6 +125,7 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 | `src/net/` | QUIC-Transport, Anmeldung, Identitäten und Datenbank |
 | `src/audio/` | Geräte, Opus, Jitterpuffer und Echofilter (AEC3) |
 | `src/video/` | Kamera, H.264, Hintergründe und Videoplayer |
+| `src/update.rs` | Updates suchen, prüfen und einspielen |
 | `src/keys.rs` | Taste für Push-to-Talk, auch außerhalb des Fensters |
 | `src/screen.rs` | Bildschirmaufnahme mit angepasster Bildrate |
 | `src/transcript.rs` | Mitschrift auf dem Server |

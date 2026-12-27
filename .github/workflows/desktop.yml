@@ -60,6 +60,8 @@ jobs:
           cp target/release/wyrmchime assets/icon.png packaging/wyrmchime.desktop LICENSE "$d/"
           cp packaging/linux.sh "$d/einrichten.sh"
           tar czf "dist/$d.tar.gz" "$d"
+          # Einzeln für die Updates aus der App.
+          cp target/release/wyrmchime "dist/$d"
       - if: runner.os == 'macOS'
         run: |
           bash packaging/macos.sh
@@ -91,6 +93,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Updateliste signieren
+        env:
+          KEY: ${{ secrets.WYRMCHIME_UPDATE_KEY }}
+        run: |
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem")
+          bash packaging/updateliste.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/key.pem"
+          rm "$RUNNER_TEMP/key.pem"
       - run: |
           cd dist
           sha256sum * > SHA256SUMS

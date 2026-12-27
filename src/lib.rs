@@ -9,6 +9,8 @@ pub mod server;
 #[cfg(feature = "transcript")]
 pub mod transcript;
 #[cfg(feature = "desktop")]
+pub mod update;
+#[cfg(feature = "desktop")]
 pub mod video;
 pub mod web;
 
