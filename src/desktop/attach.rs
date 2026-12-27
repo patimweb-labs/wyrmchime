@@ -106,7 +106,7 @@ pub fn text(ui: &mut Ui, s: &str) {
             }
             let r = ui
                 .add(
-                    Label::new(RichText::new(part).color(MINT).underline())
+                    Label::new(RichText::new(part).color(look().mint).underline())
                         .wrap()
                         .sense(Sense::click()),
                 )
@@ -192,9 +192,9 @@ fn decode(data: &[u8]) -> Option<Pictures> {
 }
 fn progress(ui: &mut Ui, part: f32, width: f32) {
     let (r, _) = ui.allocate_exact_size(vec2(width, 5.), Sense::hover());
-    ui.painter().rect_filled(r, 3, BG);
+    ui.painter().rect_filled(r, round(3), look().bg);
     let done = r.with_max_x(r.left() + r.width() * part.clamp(0., 1.));
-    ui.painter().rect_filled(done, 3, MINT);
+    ui.painter().rect_filled(done, round(3), look().mint);
 }
 impl App {
     pub fn attach_button(&mut self, ui: &mut Ui) {
@@ -223,13 +223,13 @@ impl App {
     /// The upload in progress, above the message field.
     pub fn sending(&mut self, ui: &mut Ui) {
         if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-            callout(ui, icons::PAPERCLIP, MINT, "Loslassen zum Senden");
+            callout(ui, icons::PAPERCLIP, look().mint, "Loslassen zum Senden");
         }
         let Some((name, transfer, waiting)) = &self.v.upload else {
             return;
         };
         ui.horizontal(|ui| {
-            icon_label(ui, icons::PAPERCLIP, 15., MINT);
+            icon_label(ui, icons::PAPERCLIP, 15., look().mint);
             let w = ui.available_width() - 48.;
             ui.vertical(|ui| {
                 ui.set_width(w);
@@ -312,7 +312,7 @@ impl App {
             }
             _ => (),
         }
-        ui.painter().rect_filled(rect, 8, SIDE);
+        ui.painter().rect_filled(rect, round(8), look().side);
         match p {
             Preview::Ready(all) => {
                 let whole = all.last().map_or(0., |a| a.1);
@@ -325,10 +325,10 @@ impl App {
                 }
                 stage::paint(ui, &all[i].0, rect, matches!(fit, Fit::Fill(_)), 8);
             }
-            Preview::Failed => symbol(ui.painter(), rect.center(), icons::IMAGE, 22., DIM),
+            Preview::Failed => symbol(ui.painter(), rect.center(), icons::IMAGE, 22., look().dim),
             _ => {
                 let r = Rect::from_center_size(rect.center(), Vec2::splat(20.));
-                Spinner::new().color(GOLD).paint_at(ui, r)
+                Spinner::new().color(look().gold).paint_at(ui, r)
             }
         }
         resp
@@ -337,9 +337,9 @@ impl App {
     pub fn card(&mut self, ui: &mut Ui, c: &Card) {
         let width = ui.available_width().min(380.);
         let r = Frame::new()
-            .fill(SIDE)
-            .stroke(Stroke::new(1., EDGE))
-            .corner_radius(10)
+            .fill(look().side)
+            .stroke(Stroke::new(1., look().edge))
+            .corner_radius(round(10))
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_width(width - 22.);
@@ -353,11 +353,13 @@ impl App {
                     clicked |= r.on_hover_cursor(CursorIcon::PointingHand).clicked();
                 }
                 ui.horizontal(|ui| {
-                    icon_label(ui, icons::EXTERNAL_LINK, 12., DIM);
-                    ui.add(Label::new(RichText::new(&c.site).size(12.).color(DIM)).truncate());
+                    icon_label(ui, icons::EXTERNAL_LINK, 12., look().dim);
+                    ui.add(
+                        Label::new(RichText::new(&c.site).size(12.).color(look().dim)).truncate(),
+                    );
                 });
                 if !c.title.is_empty() {
-                    let title = RichText::new(&c.title).font(bold(13.5)).color(MINT);
+                    let title = RichText::new(&c.title).font(bold(13.5)).color(look().mint);
                     clicked |= ui
                         .add(Label::new(title).wrap().sense(Sense::click()))
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -412,7 +414,7 @@ impl App {
             let w = ui.available_width().min(max.y.max(80.) * ratio);
             let full = vec2(ui.available_width(), w / ratio);
             let (area, r) = ui.allocate_exact_size(full, Sense::click());
-            ui.painter().rect_filled(area, 8, Color32::BLACK);
+            ui.painter().rect_filled(area, round(8), Color32::BLACK);
             let Some(p) = &f.player else {
                 let l = self.v.previews.get(&f.file.token);
                 if l.is_some_and(|l| !l.running()) {
@@ -426,7 +428,13 @@ impl App {
                 return;
             };
             if p.failed() {
-                symbol(ui.painter(), area.center(), icons::VIDEO_OFF, 30., DIM);
+                symbol(
+                    ui.painter(),
+                    area.center(),
+                    icons::VIDEO_OFF,
+                    30.,
+                    look().dim,
+                );
                 hint(ui, "Dieses Video lässt sich hier nicht abspielen. Speichere es und öffne es in deinem Videoplayer.");
                 save = ui
                     .add(btn(icons::DOWNLOAD, "Speichern", Tone::Primary))
@@ -463,7 +471,7 @@ impl App {
                 toggle |= ui.add(b).clicked();
                 let time = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
                 let mut at = p.position();
-                ui.label(RichText::new(time(at)).size(12.5).color(DIM));
+                ui.label(RichText::new(time(at)).size(12.5).color(look().dim));
                 let wide = ui.available_width() > 330.;
                 let rest = if wide { 250. } else { 100. };
                 ui.spacing_mut().slider_width = (ui.available_width() - rest).max(40.);
@@ -471,10 +479,10 @@ impl App {
                 if ui.add(bar).changed() {
                     p.seek(at)
                 }
-                ui.label(RichText::new(time(p.length())).size(12.5).color(DIM));
+                ui.label(RichText::new(time(p.length())).size(12.5).color(look().dim));
                 if wide {
                     let mut v = p.volume();
-                    icon_label(ui, icons::VOLUME_2, 16., DIM);
+                    icon_label(ui, icons::VOLUME_2, 16., look().dim);
                     ui.spacing_mut().slider_width = 80.;
                     if ui
                         .add(Slider::new(&mut v, 0. ..=1.).show_value(false))
@@ -527,9 +535,9 @@ impl App {
         let width = ui.available_width().min(420.);
         let mut save = false;
         Frame::new()
-            .fill(SIDE)
-            .stroke(Stroke::new(1., EDGE))
-            .corner_radius(9)
+            .fill(look().side)
+            .stroke(Stroke::new(1., look().edge))
+            .corner_radius(round(9))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(width - 22.);
@@ -543,7 +551,7 @@ impl App {
                             icons::FILE_TEXT
                         }
                     };
-                    icon_label(ui, icon, 20., GOLD);
+                    icon_label(ui, icon, 20., look().gold);
                     let w = ui.available_width() - if f.video() { 96. } else { 48. };
                     let load = self.v.downloads.get(&f.token);
                     ui.vertical(|ui| {

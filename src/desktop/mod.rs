@@ -6,6 +6,7 @@ mod panels;
 mod react;
 mod session;
 mod stage;
+mod theme;
 mod widgets;
 use attach::Fit;
 use crossbeam_channel::Receiver;
@@ -15,6 +16,7 @@ use session::{Action, Kind, Profile, Session, View};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use theme::{look, round, Tone};
 use widgets::*;
 use wyrmchime::keys;
 use wyrmchime::server::{valid_name, Person, LOBBY, MUTE};
@@ -29,6 +31,16 @@ const ONE_COLUMN: f32 = 860.;
 fn image_data(b: &[u8]) -> ColorImage {
     let img = image::load_from_memory(b).unwrap().to_rgba8();
     ColorImage::from_rgba_unmultiplied([img.width() as _, img.height() as _], img.as_raw())
+}
+/// Logo and background in the colours of the theme.
+fn pictures(ctx: &Context) -> [TextureHandle; 2] {
+    let smooth = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+    let art = include_bytes!("../../assets/valley.png");
+    [("Dragon", LOGO), ("Valley", art)].map(|(name, bytes)| {
+        let mut img = image_data(bytes);
+        look().tint(&mut img);
+        ctx.load_texture(name, img, smooth)
+    })
 }
 /// Fills `area` with the picture. `focus` picks the part that survives cropping.
 fn cover(ui: &Ui, texture: &TextureHandle, area: Rect, focus: Vec2) {
@@ -106,6 +118,7 @@ struct App {
     v: View,
     logo: TextureHandle,
     art: TextureHandle,
+    pointers: theme::Pointers,
     dialog: Dialog,
     tab: usize,
     compact: bool,
@@ -152,20 +165,18 @@ struct App {
 }
 impl App {
     fn new(ctx: &Context) -> Self {
-        style(ctx);
         let profile = Profile::load();
+        theme::set(&profile.theme);
+        style(ctx);
         lang::set(&profile.lang);
-        let smooth = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+        let [logo, art] = pictures(ctx);
         Self {
             session: Session::start(profile.clone()),
             profile,
             v: View::default(),
-            logo: ctx.load_texture("Dragon", image_data(LOGO), smooth),
-            art: ctx.load_texture(
-                "Valley",
-                image_data(include_bytes!("../../assets/valley.png")),
-                smooth,
-            ),
+            logo,
+            art,
+            pointers: Default::default(),
             dialog: Dialog::None,
             tab: 0,
             compact: false,
@@ -242,7 +253,8 @@ impl App {
     }
     fn login(&mut self, ui: &mut Ui) {
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0, SIDE);
+        ui.painter().rect_filled(full, 0, look().side);
+        look().backdrop(ui.painter(), full);
         let narrow = full.width() < ONE_COLUMN;
         let width = if narrow {
             full.width()
@@ -261,9 +273,14 @@ impl App {
             ui,
             Rect::from_min_max(pos2(left.left(), left.center().y), left.max),
             Color32::TRANSPARENT,
-            Color32::from_rgba_unmultiplied(7, 16, 22, 235),
+            look().bg.gamma_multiply(0.92),
         );
         let p = ui.painter();
+        if narrow {
+            look().seam(p, left.left_bottom(), left.right_bottom());
+        } else {
+            look().seam(p, left.right_top(), left.right_bottom());
+        }
         let corner = left.left_bottom() + if narrow { vec2(-12., 28.) } else { Vec2::ZERO };
         p.image(
             self.logo.id(),
@@ -276,14 +293,14 @@ impl App {
             Align2::LEFT_CENTER,
             "Wyrmchime",
             bold(31.),
-            TEXT,
+            look().text,
         );
         p.text(
             corner + vec2(121., -58.),
             Align2::LEFT_CENTER,
             t("Sprachchat für deine Spielrunde"),
             FontId::proportional(15.),
-            TEXT.gamma_multiply(0.85),
+            look().text.gamma_multiply(0.85),
         );
         let row = if narrow {
             (width - 48.).min(460.)
@@ -309,7 +326,7 @@ impl App {
             };
             // In a small window the space below the buttons may be cut off.
             if narrow && !problem.is_empty() {
-                callout(ui, icons::CIRCLE_ALERT, RED, &problem);
+                callout(ui, icons::CIRCLE_ALERT, look().red, &problem);
             } else {
                 hint(
                     ui,
@@ -374,7 +391,7 @@ impl App {
                     self.session.act(Action::Leave)
                 }
                 ui.horizontal(|ui| {
-                    ui.add(Spinner::new().size(16.).color(GOLD));
+                    ui.add(Spinner::new().size(16.).color(look().gold));
                     hint(ui, "Verbinde …");
                 });
             } else if ui
@@ -396,7 +413,7 @@ impl App {
             });
             if !narrow && !problem.is_empty() {
                 ui.add_space(4.);
-                callout(ui, icons::CIRCLE_ALERT, RED, &problem);
+                callout(ui, icons::CIRCLE_ALERT, look().red, &problem);
             }
         });
     }
@@ -570,13 +587,14 @@ impl App {
     fn mini(&mut self, ui: &mut Ui) {
         if self.has_stage() {
             CentralPanel::default()
-                .frame(Frame::new().fill(BG))
+                .frame(Frame::new().fill(look().bg))
                 .show(ui, |ui| self.mini_stage(ui));
             return;
         }
         CentralPanel::default()
-            .frame(Frame::new().fill(SIDE).inner_margin(14))
+            .frame(Frame::new().fill(look().side).inner_margin(14))
             .show(ui, |ui| {
+                look().backdrop(ui.painter(), ui.max_rect().expand(14.));
                 ui.horizontal(|ui| {
                     ui.image((self.logo.id(), vec2(36., 36.)));
                     let (r, _) = ui
@@ -587,7 +605,7 @@ impl App {
                         r.width(),
                         &self.room_name(),
                         bold(18.),
-                        TEXT,
+                        look().text,
                     );
                     line(
                         ui.painter(),
@@ -595,7 +613,7 @@ impl App {
                         r.width(),
                         &format!("{} · {} ms", people(self.v.people.len()), self.v.rtt),
                         FontId::proportional(12.),
-                        DIM,
+                        look().dim,
                     );
                     if ui
                         .add(icon_btn(icons::MAXIMIZE_2, "Großes Fenster", Tone::Ghost))
@@ -642,6 +660,27 @@ impl App {
         if chosen != self.profile.lang {
             lang::set(&chosen);
             self.profile.lang = chosen;
+            self.save()
+        }
+    }
+    /// Every theme shows itself in its own colours and font.
+    fn themes(&mut self, ui: &mut Ui) {
+        let mut chosen = None;
+        let w = (ui.available_width() - 8.) / 2.;
+        for pair in theme::ALL.chunks(2) {
+            ui.horizontal(|ui| {
+                for t in pair {
+                    if theme_card(ui, t, w) {
+                        chosen = Some(t.id)
+                    }
+                }
+            });
+        }
+        if let Some(id) = chosen.filter(|id| *id != look().id) {
+            theme::set(id);
+            self.profile.theme = id.into();
+            style(ui.ctx());
+            [self.logo, self.art] = pictures(ui.ctx());
             self.save()
         }
     }
@@ -777,5 +816,8 @@ impl eframe::App for App {
             self.meeting(ui)
         }
         self.dialogs(ui);
+        if !self.profile.plain_pointer {
+            self.pointers.apply(ui.ctx());
+        }
     }
 }

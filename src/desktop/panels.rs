@@ -6,6 +6,8 @@ use wyrmchime::server::{
 };
 
 const DEFAULT: &str = "Systemstandard";
+const DOCK: f32 = 72.;
+const SIDEBAR: f32 = 272.;
 
 pub fn device(ui: &mut Ui, name: &str, items: &[String], chosen: &mut String, fallback: &str) {
     hint(ui, name);
@@ -32,9 +34,9 @@ fn room_icon(id: u8) -> &'static str {
 }
 fn role_icon(rank: i32) -> Option<(&'static str, Color32)> {
     match rank {
-        4 => Some((icons::CROWN, GOLD)),
-        3 => Some((icons::SHIELD_CHECK, GOLD)),
-        2 => Some((icons::SHIELD, MINT)),
+        4 => Some((icons::CROWN, look().gold)),
+        3 => Some((icons::SHIELD_CHECK, look().gold)),
+        2 => Some((icons::SHIELD, look().mint)),
         _ => None,
     }
 }
@@ -61,16 +63,29 @@ fn manages(me: &Person, p: &Person) -> bool {
 }
 impl App {
     pub fn meeting(&mut self, ui: &mut Ui) {
+        let full = ui.max_rect();
+        self.panels(ui);
+        // Last, so no panel cuts the ornaments in half.
+        let p = ui.ctx().layer_painter(ui.layer_id());
+        let y = full.bottom() - DOCK;
+        if full.width() >= ONE_COLUMN {
+            let x = full.left() + SIDEBAR;
+            look().seam(&p, pos2(x, full.top()), pos2(x, y));
+        }
+        look().seam(&p, pos2(full.left(), y), pos2(full.right(), y));
+    }
+    fn panels(&mut self, ui: &mut Ui) {
         let narrow = ui.available_width() < ONE_COLUMN;
         Panel::bottom("dock")
-            .exact_size(72.)
+            .exact_size(DOCK)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(SIDE)
+                    .fill(look().side)
                     .inner_margin(Margin::symmetric(16, 15)),
             )
             .show(ui, |ui| {
+                look().backdrop(ui.painter(), ui.max_rect().expand2(vec2(16., 15.)));
                 if narrow {
                     self.small_dock(ui)
                 } else {
@@ -81,20 +96,27 @@ impl App {
             self.top_bar(ui);
             if self.show_rooms {
                 CentralPanel::default()
-                    .frame(Frame::new().fill(SIDE).inner_margin(16))
-                    .show(ui, |ui| self.places(ui));
+                    .frame(Frame::new().fill(look().side).inner_margin(16))
+                    .show(ui, |ui| {
+                        look().backdrop(ui.painter(), ui.max_rect().expand(16.));
+                        self.places(ui)
+                    });
                 return;
             }
         } else {
             Panel::left("rooms")
-                .exact_size(272.)
+                .exact_size(SIDEBAR)
                 .resizable(false)
-                .frame(Frame::new().fill(SIDE).inner_margin(16))
-                .show(ui, |ui| self.sidebar(ui));
+                .frame(Frame::new().fill(look().side).inner_margin(16))
+                .show(ui, |ui| {
+                    look().backdrop(ui.painter(), ui.max_rect().expand(16.));
+                    self.sidebar(ui);
+                });
         }
         CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(look().bg))
             .show(ui, |ui| {
+                look().grain(ui.painter(), ui.max_rect());
                 if self.has_stage() {
                     self.stage_panel(ui);
                     if self.theater {
@@ -105,11 +127,7 @@ impl App {
                 }
                 if self.reading {
                     CentralPanel::default()
-                        .frame(
-                            Frame::new()
-                                .fill(BG)
-                                .inner_margin(Margin::symmetric(20, 12)),
-                        )
+                        .frame(Frame::new().inner_margin(Margin::symmetric(20, 12)))
                         .show(ui, |ui| {
                             self.share_card(ui);
                             self.transcript_banner(ui);
@@ -121,7 +139,7 @@ impl App {
                 Panel::bottom("composer")
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(BG).inner_margin(Margin {
+                    .frame(Frame::new().inner_margin(Margin {
                         left: 20,
                         right: 20,
                         top: 8,
@@ -129,11 +147,7 @@ impl App {
                     }))
                     .show(ui, |ui| self.composer(ui));
                 CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(BG)
-                            .inner_margin(Margin::symmetric(20, 12)),
-                    )
+                    .frame(Frame::new().inner_margin(Margin::symmetric(20, 12)))
                     .show(ui, |ui| {
                         self.share_card(ui);
                         self.transcript_banner(ui);
@@ -179,20 +193,20 @@ impl App {
                 r.width() - 56.,
                 &me.name,
                 bold(14.5),
-                TEXT,
+                look().text,
             );
             let (state, color) = if self.v.away {
-                (t("Abwesend"), GOLD)
+                (t("Abwesend"), look().gold)
             } else if !self.in_call() {
-                (t("Nicht im Gespräch"), DIM)
+                (t("Nicht im Gespräch"), look().dim)
             } else if live {
-                (t("Du sprichst"), MINT)
+                (t("Du sprichst"), look().mint)
             } else if self.v.muted {
-                (t("Mikrofon aus"), DIM)
+                (t("Mikrofon aus"), look().dim)
             } else if self.profile.settings.ptt {
-                (t("Push-to-Talk bereit"), DIM)
+                (t("Push-to-Talk bereit"), look().dim)
             } else {
-                (t("Mikrofon bereit"), DIM)
+                (t("Mikrofon bereit"), look().dim)
             };
             line(
                 p,
@@ -296,7 +310,7 @@ impl App {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(SIDE)
+                    .fill(look().side)
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
@@ -311,7 +325,7 @@ impl App {
                         w,
                         &self.room_name(),
                         bold(18.),
-                        TEXT,
+                        look().text,
                     );
                     line(
                         p,
@@ -319,7 +333,7 @@ impl App {
                         w,
                         &format!("{} · {} ms", self.profile.server, self.v.rtt),
                         FontId::proportional(12.),
-                        DIM,
+                        look().dim,
                     );
                     if ui
                         .add(icon_btn(
@@ -375,7 +389,7 @@ impl App {
                 r.width(),
                 "Wyrmchime",
                 bold(19.),
-                TEXT,
+                look().text,
             );
             line(
                 ui.painter(),
@@ -383,7 +397,7 @@ impl App {
                 r.width(),
                 &self.profile.server,
                 FontId::proportional(12.),
-                DIM,
+                look().dim,
             );
         });
         ui.add_space(10.);
@@ -411,7 +425,7 @@ impl App {
                             rect.right_center() - vec2(17., 0.),
                             vec2(28., 28.),
                         );
-                        if small_btn(ui, at, icons::PLUS, "Neuer Raum", GOLD) {
+                        if small_btn(ui, at, icons::PLUS, "Neuer Raum", look().gold) {
                             self.show(Dialog::NewRoom)
                         }
                     }
@@ -457,12 +471,16 @@ impl App {
         if let Some(d) = zone.dnd_hover_payload::<Dragged>() {
             if d.from != id {
                 let color = if may_enter(&d.person, id, r) {
-                    MINT
+                    look().mint
                 } else {
-                    RED
+                    look().red
                 };
-                ui.painter()
-                    .rect_stroke(area, 9, Stroke::new(1.5, color), StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    area,
+                    round(9),
+                    Stroke::new(1.5, color),
+                    StrokeKind::Inside,
+                );
             }
         }
         if let Some(d) = zone.dnd_release_payload::<Dragged>() {
@@ -490,7 +508,13 @@ impl App {
         ctx.set_cursor_icon(CursorIcon::Grabbing);
         let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("carried")));
         let r = Rect::from_min_size(at + vec2(10., 6.), vec2(180., 34.));
-        p.rect(r, 10, TILE, Stroke::new(1., MINT), StrokeKind::Inside);
+        p.rect(
+            r,
+            round(10),
+            look().tile,
+            Stroke::new(1., look().mint),
+            StrokeKind::Inside,
+        );
         let left = r.left_center();
         avatar(
             &p,
@@ -506,7 +530,7 @@ impl App {
             132.,
             &d.person.name,
             bold(13.5),
-            TEXT,
+            look().text,
         );
     }
     fn person_menu(&mut self, ui: &mut Ui, id: u8, room: u8, p: &Person, me: &Person) {
@@ -516,12 +540,12 @@ impl App {
         } else {
             "Profil öffnen"
         };
-        if entry(ui, icons::USER, label, TEXT) {
+        if entry(ui, icons::USER, label, look().text) {
             self.show(Dialog::Person(id))
         }
         if !own
             && room == self.v.room
-            && entry(ui, icons::MESSAGE_CIRCLE, "Private Nachricht", TEXT)
+            && entry(ui, icons::MESSAGE_CIRCLE, "Private Nachricht", look().text)
         {
             self.dm = id;
             self.show_rooms = false;
@@ -560,16 +584,16 @@ impl App {
                     continue;
                 }
                 let (label, op) = if p.rights & bit != 0 { free } else { lock };
-                if entry(ui, icon, label, TEXT) {
+                if entry(ui, icon, label, look().text) {
                     self.send(7, &format!("{op} {}", p.uid))
                 }
             }
-            if entry(ui, icons::LOG_OUT, "Vom Server trennen", RED) {
+            if entry(ui, icons::LOG_OUT, "Vom Server trennen", look().red) {
                 self.send(7, &format!("kick {}", p.uid))
             }
         }
         if allowed && me.rank() >= 3 {
-            if entry(ui, icons::BAN, "Identität sperren", RED) {
+            if entry(ui, icons::BAN, "Identität sperren", look().red) {
                 self.show(Dialog::Ban(id))
             }
             ui.add_space(6.);
@@ -589,7 +613,7 @@ impl App {
             for (&to, r) in rooms.range(LOBBY..).chain(rooms.range(..LOBBY)) {
                 if to != room
                     && may_enter(p, to, r)
-                    && entry(ui, room_icon(to), &shown_room(to, r), TEXT)
+                    && entry(ui, room_icon(to), &shown_room(to, r), look().text)
                 {
                     self.relocate(id, p.uid, to)
                 }
@@ -605,22 +629,22 @@ impl App {
         let p = ui.painter();
         if selected || inside || resp.has_focus() {
             let fill = if selected {
-                GOLD.gamma_multiply(0.14)
+                look().gold.gamma_multiply(0.14)
             } else {
-                TILE
+                look().tile
             };
-            p.rect_filled(rect, 9, fill);
+            p.rect_filled(rect, round(9), fill);
         }
         let fg = if selected {
-            GOLD
+            look().gold
         } else if allowed {
-            TEXT
+            look().text
         } else {
-            DIM.gamma_multiply(0.7)
+            look().dim.gamma_multiply(0.7)
         };
         let mid = rect.center().y;
         let faded = if selected {
-            GOLD
+            look().gold
         } else {
             fg.gamma_multiply(0.8)
         };
@@ -640,14 +664,26 @@ impl App {
         let deletes = me.rank() >= 3 && id != LOBBY;
         if deletes && inside && !DragAndDrop::has_any_payload(ui.ctx()) {
             let at = Rect::from_center_size(pos2(rect.right() - 20., mid), vec2(30., 30.));
-            if small_btn(ui, at, icons::TRASH_2, "Raum löschen", RED) {
+            if small_btn(ui, at, icons::TRASH_2, "Raum löschen", look().red) {
                 self.show(Dialog::DropRoom(id))
             }
         } else if !allowed {
-            symbol(p, pos2(rect.right() - 18., mid), icons::LOCK, 14., DIM);
+            symbol(
+                p,
+                pos2(rect.right() - 18., mid),
+                icons::LOCK,
+                14.,
+                look().dim,
+            );
         } else if !r.people.is_empty() {
-            let color = if selected { GOLD } else { DIM };
-            symbol(p, pos2(rect.right() - 34., mid), icons::USERS, 13., DIM);
+            let color = if selected { look().gold } else { look().dim };
+            symbol(
+                p,
+                pos2(rect.right() - 34., mid),
+                icons::USERS,
+                13.,
+                look().dim,
+            );
             p.text(
                 pos2(rect.right() - 12., mid),
                 Align2::RIGHT_CENTER,
@@ -663,13 +699,13 @@ impl App {
                 hint(ui, "Du bist in diesem Raum.");
             } else if !allowed {
                 hint(ui, "Dieser Raum ist für dich gesperrt.");
-            } else if entry(ui, icons::LOG_IN, "Beitreten", TEXT) {
+            } else if entry(ui, icons::LOG_IN, "Beitreten", look().text) {
                 self.relocate(self.v.me, me.uid, id)
             }
-            if me.rank() >= 3 && entry(ui, icons::PLUS, "Neuer Raum", TEXT) {
+            if me.rank() >= 3 && entry(ui, icons::PLUS, "Neuer Raum", look().text) {
                 self.show(Dialog::NewRoom)
             }
-            if deletes && entry(ui, icons::TRASH_2, "Raum löschen", RED) {
+            if deletes && entry(ui, icons::TRASH_2, "Raum löschen", look().red) {
                 self.show(Dialog::DropRoom(id))
             }
         });
@@ -706,7 +742,7 @@ impl App {
         }
         let paint = ui.painter();
         if !small && (resp.hovered() || resp.has_focus()) {
-            paint.rect_filled(rect, 9, TILE);
+            paint.rect_filled(rect, round(9), look().tile);
         }
         let radius = 11.;
         let mid = rect.center().y;
@@ -719,21 +755,21 @@ impl App {
             (
                 self.in_call() && p.state & 2 != 0,
                 icons::HEADPHONE_OFF,
-                RED,
+                look().red,
             ),
-            (p.rights & MUTE != 0, icons::BAN, RED),
+            (p.rights & MUTE != 0, icons::BAN, look().red),
             (
                 self.in_call() && p.state & 1 != 0 && p.rights & MUTE == 0,
                 icons::MIC_OFF,
-                DIM,
+                look().dim,
             ),
-            (gone, icons::COFFEE, GOLD),
-            (self.v.source == id, icons::MONITOR_UP, MINT),
-            (p.state & CAMERA != 0, icons::VIDEO, MINT),
+            (gone, icons::COFFEE, look().gold),
+            (self.v.source == id, icons::MONITOR_UP, look().mint),
+            (p.state & CAMERA != 0, icons::VIDEO, look().mint),
             (
                 self.v.transcript == 1 && p.state & AGREES != 0,
                 icons::CAPTIONS,
-                GOLD,
+                look().gold,
             ),
         ] {
             if show {
@@ -746,11 +782,11 @@ impl App {
         let room = x - left + 6. - if role.is_some() { 22. } else { 0. };
         let y = mid;
         let color = if live {
-            MINT
+            look().mint
         } else if gone {
-            DIM
+            look().dim
         } else {
-            TEXT
+            look().text
         };
         let used = line(
             paint,
@@ -789,12 +825,7 @@ impl App {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         ui.spacing_mut().item_spacing.y = spacing;
         cover(ui, &self.art, rect, vec2(0.5, 0.15));
-        shade(
-            ui,
-            rect,
-            Color32::from_rgba_unmultiplied(11, 20, 26, 40),
-            BG,
-        );
+        shade(ui, rect, look().bg.gamma_multiply(0.16), look().bg);
         let p = ui.painter();
         let base = rect.left_bottom() + vec2(22., 0.);
         line(
@@ -803,27 +834,27 @@ impl App {
             rect.width() - 190.,
             &self.room_name(),
             bold(28.),
-            TEXT,
+            look().text,
         );
         p.text(
             base - vec2(-1., 13.),
             Align2::LEFT_CENTER,
             tf("{} im Raum", &[&people(self.v.people.len())]),
             FontId::proportional(13.),
-            TEXT.gamma_multiply(0.8),
+            look().text.gamma_multiply(0.8),
         );
         // Connection quality
         let (color, word) = if self.v.loss >= 4 || self.v.rtt > 180 {
-            (RED, "Schlechte Verbindung")
+            (look().red, "Schlechte Verbindung")
         } else if self.v.loss > 0 || self.v.rtt > 100 {
-            (GOLD, "Mittlere Verbindung")
+            (look().gold, "Mittlere Verbindung")
         } else {
-            (MINT, "Gute Verbindung")
+            (look().mint, "Gute Verbindung")
         };
         let text = p.layout_no_wrap(format!("{} ms", self.v.rtt), bold(12.5), color);
         let w = text.size().x + 42.;
         let pill = Rect::from_min_size(rect.right_top() + vec2(-w - 16., 16.), vec2(w, 28.));
-        p.rect_filled(pill, 14, Color32::from_rgba_unmultiplied(11, 20, 26, 215));
+        p.rect_filled(pill, round(14), look().bg.gamma_multiply(0.84));
         symbol(
             p,
             pill.left_center() + vec2(17., -1.),
@@ -860,7 +891,7 @@ impl App {
             callout(
                 ui,
                 icons::CIRCLE_ALERT,
-                RED,
+                look().red,
                 &server_text(&self.v.audio_error),
             );
         }
@@ -871,9 +902,9 @@ impl App {
         let tight = ui.available_width() < 480.;
         let button = if tight { icon_btn } else { btn };
         Frame::new()
-            .fill(SIDE)
-            .stroke(Stroke::new(1., EDGE))
-            .corner_radius(11)
+            .fill(look().side)
+            .stroke(Stroke::new(1., look().edge))
+            .corner_radius(round(11))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -888,7 +919,7 @@ impl App {
                         r.left_center() + vec2(11., 0.),
                         icons::MONITOR,
                         20.,
-                        MINT,
+                        look().mint,
                     );
                     let text = if mine {
                         t("Du teilst deinen Bildschirm").to_owned()
@@ -902,7 +933,7 @@ impl App {
                         r.width() - 34.,
                         &text,
                         bold(14.),
-                        TEXT,
+                        look().text,
                     );
                     let n = self.v.viewers;
                     line(
@@ -914,7 +945,7 @@ impl App {
                             _ => tf("Zuschauer: {}", &[&n.to_string()]),
                         },
                         FontId::proportional(12.),
-                        DIM,
+                        look().dim,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if mine {
@@ -964,8 +995,8 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space((h * 0.5 - 62.).max(4.));
                 let (r, _) = ui.allocate_exact_size(vec2(52., 52.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 26., SIDE);
-                symbol(ui.painter(), r.center(), icons::MESSAGE_CIRCLE, 24., GOLD);
+                ui.painter().circle_filled(r.center(), 26., look().side);
+                symbol(ui.painter(), r.center(), icons::MESSAGE_CIRCLE, 24., look().gold);
                 ui.label(title("Willkommen in der Runde", 19.));
                 hint(
                     ui,
@@ -1014,11 +1045,11 @@ impl App {
             let name = self.v.display(self.dm);
             ui.horizontal(|ui| {
                 ui.allocate_space(vec2(0., 40.));
-                icon_label(ui, icons::LOCK, 14., GOLD);
+                icon_label(ui, icons::LOCK, 14., look().gold);
                 ui.label(
                     RichText::new(tf("Privat an {}", &[&name]))
                         .font(bold(13.))
-                        .color(GOLD),
+                        .color(look().gold),
                 );
                 if ui.available_width() > 320. {
                     hint(ui, "· nur ihr beide und der Serverbetreiber");
@@ -1083,7 +1114,7 @@ impl App {
             ui.label(
                 RichText::new(tf("{} von {} Byte", &[&used.to_string(), &MAX.to_string()]))
                     .size(12.)
-                    .color(if used > MAX { RED } else { DIM }),
+                    .color(if used > MAX { look().red } else { look().dim }),
             );
         }
     }
@@ -1194,6 +1225,26 @@ impl App {
             }
             2 => self.filter_panel(ui),
             _ => {
+                hint(ui, "Design");
+                self.themes(ui);
+                hint(ui, "Mauszeiger");
+                let now = self.profile.plain_pointer as usize;
+                if let Some(i) = segments(ui, &["Vom Design", "Vom System"], Some(now)) {
+                    self.profile.plain_pointer = i == 1;
+                    // Looks for new files as well.
+                    self.pointers = Default::default();
+                    self.save();
+                }
+                if !self.profile.plain_pointer {
+                    let folder = theme::own_pointers();
+                    hint(
+                        ui,
+                        &tf(
+                            "Eigene Zeiger: zeiger.png und hand.png (oder .cur) in {}",
+                            &[&folder.display().to_string()],
+                        ),
+                    );
+                }
                 hint(ui, "Sprache");
                 let w = ui.available_width();
                 self.language(ui, w);
@@ -1268,7 +1319,7 @@ impl App {
                     callout(
                         ui,
                         icons::CIRCLE_ALERT,
-                        RED,
+                        look().red,
                         &server_text(&self.v.audio_error),
                     );
                 }
@@ -1484,7 +1535,7 @@ impl App {
         eyebrow(ui, "SPRACHRÄUME");
         for (&i, r) in self.v.rooms.range(..LOBBY) {
             ui.horizontal(|ui| {
-                icon_label(ui, room_icon(i), 16., DIM);
+                icon_label(ui, room_icon(i), 16., look().dim);
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width() - 50., 40.), Sense::hover());
                 line(
@@ -1493,7 +1544,7 @@ impl App {
                     rect.width(),
                     &shown_room(i, r),
                     FontId::proportional(14.5),
-                    TEXT,
+                    look().text,
                 );
                 if ui
                     .add(icon_btn(icons::TRASH_2, "Raum löschen", Tone::Off))
@@ -1718,14 +1769,14 @@ impl App {
                 .interactable(false)
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(TILE)
-                        .stroke(Stroke::new(1., EDGE))
-                        .corner_radius(11)
+                        .fill(look().tile)
+                        .stroke(Stroke::new(1., look().edge))
+                        .corner_radius(round(11))
                         .inner_margin(Margin::symmetric(14, 9))
                         .show(ui, |ui| {
                             ui.set_max_width((ctx.content_rect().width() - 60.).min(440.));
                             ui.horizontal(|ui| {
-                                icon_label(ui, icons::INFO, 16., GOLD);
+                                icon_label(ui, icons::INFO, 16., look().gold);
                                 ui.add(Label::new(&self.toast).wrap());
                             });
                         });
@@ -1739,12 +1790,12 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
         ui.add_space(4.);
         ui.horizontal(|ui| {
             ui.add_space(8.);
-            icon_label(ui, icons::INFO, 14., DIM);
+            icon_label(ui, icons::INFO, 14., look().dim);
             ui.add(
                 Label::new(
                     RichText::new(format!("{}  ·  {}", server_text(&m.text), m.time))
                         .size(13.)
-                        .color(DIM),
+                        .color(look().dim),
                 )
                 .wrap(),
             )
@@ -1759,11 +1810,11 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
     }
     Frame::new()
         .fill(if private {
-            GOLD.gamma_multiply(0.08)
+            look().gold.gamma_multiply(0.08)
         } else {
             Color32::TRANSPARENT
         })
-        .corner_radius(9)
+        .corner_radius(round(9))
         .inner_margin(Margin::symmetric(8, if private { 6 } else { 0 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1778,9 +1829,9 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
                     if head {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&m.name).font(bold(14.)).color(if private {
-                                GOLD
+                                look().gold
                             } else {
-                                MINT
+                                look().mint
                             }))
                             .on_hover_text(format!(
                                 "{} #{}",
@@ -1788,7 +1839,7 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
                                 m.uid
                             ));
                             if private {
-                                icon_label(ui, icons::LOCK, 12., GOLD);
+                                icon_label(ui, icons::LOCK, 12., look().gold);
                                 hint(
                                     ui,
                                     if m.kind == Kind::PrivateTo {
@@ -1801,7 +1852,7 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
                             ui.label(
                                 RichText::new(format!("#{} · {}", m.uid, m.time))
                                     .size(11.5)
-                                    .color(DIM.gamma_multiply(0.8)),
+                                    .color(look().dim.gamma_multiply(0.8)),
                             );
                         });
                     }

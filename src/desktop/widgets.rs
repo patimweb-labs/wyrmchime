@@ -1,19 +1,11 @@
 // Shared look: colours, fonts and the few controls every screen is built from.
-use super::{icons, lang::t};
+use super::{
+    icons,
+    lang::t,
+    theme::{self, look, round, Kind, Tone},
+};
 use eframe::egui::*;
 use std::sync::Arc;
-
-pub const BG: Color32 = Color32::from_rgb(11, 20, 26);
-pub const SIDE: Color32 = Color32::from_rgb(17, 30, 37);
-pub const TILE: Color32 = Color32::from_rgb(28, 45, 53);
-pub const EDGE: Color32 = Color32::from_rgb(45, 66, 74);
-pub const GOLD: Color32 = Color32::from_rgb(247, 205, 130);
-pub const MINT: Color32 = Color32::from_rgb(117, 222, 193);
-pub const DIM: Color32 = Color32::from_rgb(160, 182, 187);
-pub const TEXT: Color32 = Color32::from_rgb(240, 241, 234);
-pub const RED: Color32 = Color32::from_rgb(255, 150, 134);
-const MINT_BG: Color32 = Color32::from_rgb(25, 62, 60);
-const RED_BG: Color32 = Color32::from_rgb(72, 38, 40);
 
 pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Bold".into()))
@@ -21,50 +13,113 @@ pub fn bold(size: f32) -> FontId {
 fn symbols(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Lucide".into()))
 }
-pub fn style(ctx: &Context) {
+/// Loads the fonts of all themes. `style` picks the ones in use.
+fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    for (name, bytes) in [
+    // Same apparent size for all of them.
+    for (name, scale, bytes) in [
         (
             "Inter",
+            1.,
             include_bytes!("../../assets/Inter-Regular.ttf") as &[u8],
         ),
-        ("Bold", include_bytes!("../../assets/Inter-SemiBold.ttf")),
-        ("Lucide", include_bytes!("../../assets/lucide.ttf")),
-        ("Emoji", include_bytes!("../../assets/NotoColorEmoji.ttf")),
+        (
+            "InterBold",
+            1.,
+            include_bytes!("../../assets/Inter-SemiBold.ttf"),
+        ),
+        (
+            "Alegreya",
+            1.12,
+            include_bytes!("../../assets/AlegreyaSans-Medium.ttf"),
+        ),
+        (
+            "AlegreyaBold",
+            1.12,
+            include_bytes!("../../assets/AlegreyaSans-ExtraBold.ttf"),
+        ),
+        (
+            "Plex",
+            0.92,
+            include_bytes!("../../assets/PlexMono-Regular.ttf"),
+        ),
+        (
+            "PlexBold",
+            0.92,
+            include_bytes!("../../assets/PlexMono-SemiBold.ttf"),
+        ),
+        (
+            "Spectral",
+            1.04,
+            include_bytes!("../../assets/Spectral-Medium.ttf"),
+        ),
+        (
+            "SpectralBold",
+            1.04,
+            include_bytes!("../../assets/Spectral-Bold.ttf"),
+        ),
+        ("Lucide", 1., include_bytes!("../../assets/lucide.ttf")),
+        (
+            "Emoji",
+            1.,
+            include_bytes!("../../assets/NotoColorEmoji.ttf"),
+        ),
     ] {
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        let data = FontData::from_static(bytes).tweak(FontTweak {
+            scale,
+            // This one sits high in its line.
+            y_offset_factor: if name.starts_with("Alegreya") {
+                0.09
+            } else {
+                0.
+            },
+            ..Default::default()
+        });
+        fonts.font_data.insert(name.into(), Arc::new(data));
         let mut chain = vec![name.to_owned()];
         if name != "Lucide" && name != "Emoji" {
             // Before the single-colour ones that come with egui.
             chain.push("Emoji".into());
             chain.extend(fallback.iter().cloned());
         }
-        let family = if name == "Inter" {
-            FontFamily::Proportional
-        } else {
-            FontFamily::Name(name.into())
-        };
+        fonts.families.insert(FontFamily::Name(name.into()), chain);
+    }
+    let (regular, strong) = look().fonts();
+    for (family, name) in [
+        (FontFamily::Proportional, regular),
+        (FontFamily::Name("Bold".into()), strong),
+    ] {
+        let chain = fonts.families[&FontFamily::Name(name.into())].clone();
         fonts.families.insert(family, chain);
     }
-    ctx.set_fonts(fonts);
-
+    fonts
+}
+/// Applies the current theme.
+pub fn style(ctx: &Context) {
+    ctx.set_fonts(fonts());
     let mut v = Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = SIDE;
-    v.window_stroke = Stroke::new(1., EDGE);
-    v.extreme_bg_color = BG;
-    v.faint_bg_color = TILE;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = Color32::from_rgb(40, 94, 92);
-    v.selection.stroke = Stroke::new(1., MINT);
-    v.hyperlink_color = MINT;
-    v.handle_shape = style::HandleShape::Circle;
+    v.panel_fill = look().bg;
+    v.window_fill = look().side;
+    v.window_stroke = Stroke::new(1., look().edge);
+    v.extreme_bg_color = look().bg;
+    v.faint_bg_color = look().tile;
+    v.override_text_color = Some(look().text);
+    v.selection.bg_fill = if look().kind == Kind::Wyrm {
+        Color32::from_rgb(40, 94, 92)
+    } else {
+        look().on.lerp_to_gamma(look().mint, 0.2)
+    };
+    v.selection.stroke = Stroke::new(1., look().mint);
+    v.hyperlink_color = look().mint;
+    v.handle_shape = match look().kind {
+        Kind::Wyrm => style::HandleShape::Circle,
+        _ => style::HandleShape::Rect { aspect_ratio: 0.6 },
+    };
     v.slider_trailing_fill = true;
-    v.menu_corner_radius = 10.into();
-    let radius = CornerRadius::same(8);
+    v.menu_corner_radius = round(10);
+    v.window_corner_radius = round(10);
+    let radius = round(8);
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -73,14 +128,14 @@ pub fn style(ctx: &Context) {
         &mut v.widgets.open,
     ] {
         w.corner_radius = radius;
-        w.bg_stroke = Stroke::new(1., EDGE);
-        w.bg_fill = TILE;
-        w.weak_bg_fill = TILE;
+        w.bg_stroke = Stroke::new(1., look().edge);
+        w.bg_fill = look().tile;
+        w.weak_bg_fill = look().tile;
         w.expansion = 0.;
     }
-    v.widgets.hovered.bg_fill = EDGE;
-    v.widgets.hovered.weak_bg_fill = EDGE;
-    v.widgets.active.bg_stroke = Stroke::new(1., MINT);
+    v.widgets.hovered.bg_fill = look().edge;
+    v.widgets.hovered.weak_bg_fill = look().edge;
+    v.widgets.active.bg_stroke = Stroke::new(1., look().mint);
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = vec2(8., 8.);
@@ -114,15 +169,15 @@ pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: 
     used
 }
 pub fn title(s: &str, size: f32) -> RichText {
-    RichText::new(t(s)).font(bold(size)).color(TEXT)
+    RichText::new(t(s)).font(bold(size)).color(look().text)
 }
 pub fn hint(ui: &mut Ui, s: &str) {
-    ui.label(RichText::new(t(s)).color(DIM).size(13.));
+    ui.label(RichText::new(t(s)).color(look().dim).size(13.));
 }
 pub fn eyebrow(ui: &mut Ui, s: &str) {
     ui.label(
         RichText::new(t(s))
-            .color(GOLD)
+            .color(look().gold)
             .font(bold(11.))
             .extra_letter_spacing(1.3),
     );
@@ -132,7 +187,7 @@ pub fn callout(ui: &mut Ui, icon: &str, color: Color32, text: &str) {
     Frame::new()
         .fill(color.gamma_multiply(0.12))
         .stroke(Stroke::new(1., color.gamma_multiply(0.45)))
-        .corner_radius(9)
+        .corner_radius(round(9))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -143,14 +198,6 @@ pub fn callout(ui: &mut Ui, icon: &str, color: Color32, text: &str) {
         });
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Tone {
-    Primary,
-    Plain,
-    Ghost,
-    On,
-    Off,
-}
 pub struct Btn<'a> {
     icon: &'a str,
     label: &'a str,
@@ -184,16 +231,9 @@ impl Widget for Btn<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         const H: f32 = 40.;
         let font = bold(14.);
-        let (fill, over, fg) = match self.tone {
-            Tone::Primary => (GOLD, Color32::from_rgb(255, 221, 158), BG),
-            Tone::Plain => (TILE, EDGE, TEXT),
-            Tone::Ghost => (Color32::TRANSPARENT, TILE, DIM),
-            Tone::On => (MINT_BG, Color32::from_rgb(33, 78, 75), MINT),
-            Tone::Off => (RED_BG, Color32::from_rgb(92, 47, 49), RED),
-        };
         let galley = self.named.then(|| {
             ui.painter()
-                .layout_no_wrap(self.label.into(), font.clone(), fg)
+                .layout_no_wrap(self.label.into(), font.clone(), Color32::PLACEHOLDER)
         });
         let text = galley.as_ref().map_or(0., |g| g.size().x);
         let gap = if self.icon.is_empty() || !self.named {
@@ -216,20 +256,16 @@ impl Widget for Btn<'_> {
             } else {
                 rect
             };
-            p.rect_filled(body, 9, fill.lerp_to_gamma(over, hot));
+            let down = resp.is_pointer_button_down_on();
+            let fg = look().button(p, body, self.tone, hot, down);
             if resp.has_focus() {
                 p.rect_stroke(
                     rect.expand(2.),
-                    11,
-                    Stroke::new(1.5, MINT),
+                    round(11),
+                    Stroke::new(1.5, look().mint),
                     StrokeKind::Middle,
                 );
             }
-            let fg = if self.tone == Tone::Ghost && resp.hovered() {
-                TEXT
-            } else {
-                fg
-            };
             let mut x = body.center().x - inner / 2.;
             if !self.icon.is_empty() {
                 symbol(p, pos2(x + mark / 2., body.center().y), self.icon, 17.5, fg);
@@ -260,20 +296,25 @@ pub fn field(
     let id = Id::unique(("field", id));
     let focus = ui.memory(|m| m.has_focus(id));
     Frame::new()
-        .fill(BG)
-        .stroke(Stroke::new(1., if focus { MINT } else { EDGE }))
-        .corner_radius(9)
+        .fill(look().bg)
+        .stroke(Stroke::new(
+            1.,
+            if focus { look().mint } else { look().edge },
+        ))
+        .corner_radius(round(9))
         .inner_margin(Margin::symmetric(12, 4))
         .show(ui, |ui| {
             ui.set_width(width - 26.);
             ui.horizontal(|ui| {
-                icon_label(ui, icon, 16., if focus { MINT } else { DIM });
+                icon_label(ui, icon, 16., if focus { look().mint } else { look().dim });
                 ui.add(
                     TextEdit::singleline(value)
                         .id(id)
                         .frame(Frame::NONE)
                         .password(password)
-                        .hint_text(RichText::new(t(placeholder)).color(DIM.gamma_multiply(0.75)))
+                        .hint_text(
+                            RichText::new(t(placeholder)).color(look().dim.gamma_multiply(0.75)),
+                        )
                         .margin(Margin::ZERO)
                         .align(Align2::LEFT_CENTER)
                         .min_size(vec2(0., 30.))
@@ -300,27 +341,29 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         rect.width() - 50.,
         label,
         FontId::proportional(14.5),
-        TEXT,
+        look().text,
     );
     let t = ui.ctx().animate_bool(resp.id, *on);
     let track = Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(38., 22.));
-    p.rect_filled(track, 11, EDGE.lerp_to_gamma(MINT, t));
+    p.rect_filled(track, round(11), look().edge.lerp_to_gamma(look().mint, t));
     if resp.has_focus() || resp.hovered() {
         p.rect_stroke(
             track.expand(2.),
-            13,
-            Stroke::new(1., MINT),
+            round(13),
+            Stroke::new(1., look().mint),
             StrokeKind::Middle,
         );
     }
     let x = lerp(track.left() + 11. ..=track.right() - 11., t);
-    p.circle_filled(pos2(x, track.center().y), 8., TEXT.lerp_to_gamma(BG, t));
+    let knob = Rect::from_center_size(pos2(x, track.center().y), vec2(16., 16.));
+    let color = look().text.lerp_to_gamma(look().bg, t);
+    p.rect_filled(knob, round(8), color);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 /// Equal segments. Returns the index that was clicked.
 pub fn segments(ui: &mut Ui, labels: &[&str], selected: Option<usize>) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
-    ui.painter().rect_filled(rect, 9, BG);
+    ui.painter().rect_filled(rect, round(9), look().bg);
     let w = (rect.width() - 6.) / labels.len().max(1) as f32;
     let mut hit = None;
     for (i, label) in labels.iter().map(|l| t(l)).enumerate() {
@@ -339,9 +382,9 @@ pub fn segments(ui: &mut Ui, labels: &[&str], selected: Option<usize>) -> Option
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), on, label));
         if on || resp.hovered() || resp.has_focus() {
             ui.painter()
-                .rect_filled(r, 7, if on { MINT_BG } else { TILE });
+                .rect_filled(r, round(7), if on { look().on } else { look().tile });
         }
-        let (font, color) = (bold(13.), if on { MINT } else { DIM });
+        let (font, color) = (bold(13.), if on { look().mint } else { look().dim });
         let g = ui
             .painter()
             .layout_no_wrap(label.into(), font.clone(), color);
@@ -359,16 +402,16 @@ pub fn slide(ui: &mut Ui, label: &str, value: String, slider: Slider<'_>) -> Res
     ui.horizontal(|ui| {
         ui.label(t(label));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).font(bold(13.)).color(MINT));
+            ui.label(RichText::new(value).font(bold(13.)).color(look().mint));
         });
     });
     ui.scope(|ui| {
         ui.spacing_mut().slider_width = ui.available_width();
         ui.spacing_mut().interact_size.y = 20.;
         let v = ui.visuals_mut();
-        v.widgets.inactive.bg_fill = EDGE;
-        v.selection.bg_fill = MINT;
-        v.widgets.inactive.fg_stroke = Stroke::new(1., MINT);
+        v.widgets.inactive.bg_fill = look().edge;
+        v.selection.bg_fill = look().mint;
+        v.widgets.inactive.fg_stroke = Stroke::new(1., look().mint);
         ui.add(slider.show_value(false))
     })
     .inner
@@ -378,7 +421,15 @@ pub fn choice(ui: &mut Ui, id: &str, current: &str, body: impl FnOnce(&mut Ui)) 
         .width(ui.available_width())
         .truncate()
         .selected_text(current)
-        .icon(|ui, rect, _, _| symbol(ui.painter(), rect.center(), icons::CHEVRON_DOWN, 16., DIM))
+        .icon(|ui, rect, _, _| {
+            symbol(
+                ui.painter(),
+                rect.center(),
+                icons::CHEVRON_DOWN,
+                16.,
+                look().dim,
+            )
+        })
         .show_ui(ui, body);
 }
 pub fn meter(ui: &mut Ui, value: f32, height: f32) {
@@ -390,17 +441,17 @@ pub fn meter(ui: &mut Ui, value: f32, height: f32) {
     for i in 0..count {
         let at = i as f32 / count as f32;
         let c = if at >= filled {
-            EDGE.gamma_multiply(0.7)
+            look().edge.gamma_multiply(0.7)
         } else if at > 0.92 {
-            RED
+            look().red
         } else if at > 0.76 {
-            GOLD
+            look().gold
         } else {
-            MINT
+            look().mint
         };
         p.rect_filled(
             Rect::from_min_size(rect.min + vec2(i as f32 * dx, 0.), vec2(dx - 2., height)),
-            2,
+            round(2),
             c,
         );
     }
@@ -417,9 +468,24 @@ pub fn avatar(p: &Painter, at: Pos2, r: f32, name: &str, uid: i64, speaking: boo
         (106, 90, 48),
     ];
     let (red, green, blue) = HUES[uid.rem_euclid(HUES.len() as i64) as usize];
-    p.circle_filled(at, r, Color32::from_rgb(red, green, blue));
+    let l = look();
+    let square = Rect::from_center_size(at, Vec2::splat(r * 2.));
+    if l.kind == Kind::Vault {
+        let edge = Stroke::new(1., l.dim);
+        p.rect(square, 0, l.on, edge, StrokeKind::Inside);
+    } else {
+        p.circle_filled(at, r, Color32::from_rgb(red, green, blue));
+        if l.kind != Kind::Wyrm {
+            p.circle_stroke(at, r, Stroke::new(1., l.gold.gamma_multiply(0.7)));
+        }
+    }
     if speaking {
-        p.circle_stroke(at, r + 2., Stroke::new(2., MINT));
+        let ring = Stroke::new(2., l.mint);
+        if l.kind == Kind::Vault {
+            p.rect_stroke(square.expand(2.), 0, ring, StrokeKind::Middle);
+        } else {
+            p.circle_stroke(at, r + 2., ring);
+        }
     }
     let initial = name
         .chars()
@@ -427,17 +493,33 @@ pub fn avatar(p: &Painter, at: Pos2, r: f32, name: &str, uid: i64, speaking: boo
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
-    p.text(at, Align2::CENTER_CENTER, initial, bold(r * 0.95), TEXT);
+    p.text(
+        at,
+        Align2::CENTER_CENTER,
+        initial,
+        bold(r * 0.95),
+        look().text,
+    );
 }
 /// A key as it looks on the keyboard.
 pub fn key_cap(ui: &mut Ui, name: &str, waiting: bool) {
-    let color = if waiting { MINT } else { TEXT };
+    let color = if waiting { look().mint } else { look().text };
     let g = ui.painter().layout_no_wrap(name.into(), bold(14.), color);
     let (r, _) = ui.allocate_exact_size(vec2((g.size().x + 26.).max(44.), 40.), Sense::hover());
     let p = ui.painter();
-    let edge = Stroke::new(1., if waiting { MINT } else { EDGE });
-    p.rect_filled(r.shrink2(vec2(0., 2.)).translate(vec2(0., 2.)), 8, EDGE);
-    p.rect(r.shrink2(vec2(0., 3.)), 8, BG, edge, StrokeKind::Inside);
+    let edge = Stroke::new(1., if waiting { look().mint } else { look().edge });
+    p.rect_filled(
+        r.shrink2(vec2(0., 2.)).translate(vec2(0., 2.)),
+        round(8),
+        look().edge,
+    );
+    p.rect(
+        r.shrink2(vec2(0., 3.)),
+        round(8),
+        look().bg,
+        edge,
+        StrokeKind::Inside,
+    );
     p.galley(r.center() - g.size() / 2., g, color);
 }
 /// Row in a context menu.
@@ -447,7 +529,7 @@ pub fn entry(ui: &mut Ui, icon: &str, label: &str, color: Color32) -> bool {
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
     if resp.hovered() || resp.has_focus() {
-        p.rect_filled(rect, 7, EDGE);
+        p.rect_filled(rect, round(7), look().edge);
     }
     let left = rect.left_center();
     symbol(p, left + vec2(17., 0.), icon, 15.5, color);
@@ -473,7 +555,7 @@ pub fn small_btn(ui: &mut Ui, rect: Rect, icon: &str, label: &str, color: Color3
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
     if resp.hovered() || resp.has_focus() {
-        p.rect_filled(rect, 7, EDGE);
+        p.rect_filled(rect, round(7), look().edge);
     }
     symbol(p, rect.center(), icon, 16., color);
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -493,10 +575,10 @@ pub fn modal<R>(
         .backdrop_color(Color32::from_black_alpha(165))
         .frame(
             Frame::new()
-                .fill(SIDE)
+                .fill(look().side)
                 .inner_margin(22)
-                .corner_radius(16)
-                .stroke(Stroke::new(1., EDGE))
+                .corner_radius(round(16))
+                .stroke(Stroke::new(1., look().edge))
                 .shadow(Shadow {
                     offset: [0, 12],
                     blur: 40,
@@ -505,10 +587,11 @@ pub fn modal<R>(
                 }),
         )
         .show(ctx, |ui| {
+            let ground = ui.painter().add(Shape::Noop);
             ui.set_width(width.min(ctx.content_rect().width() - 64.));
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(24., 40.), Sense::hover());
-                symbol(ui.painter(), r.center(), icon, 21., GOLD);
+                symbol(ui.painter(), r.center(), icon, 21., look().gold);
                 ui.add_sized([ui.available_width() - 50., 40.], |ui: &mut Ui| {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(Label::new(title(heading, 20.)).truncate())
@@ -522,7 +605,60 @@ pub fn modal<R>(
                 });
             });
             ui.add_space(6.);
-            body(ui)
+            let out = body(ui);
+            // Behind the controls, now that the size is known.
+            let area = ui.min_rect().expand(22.);
+            let p = ui.painter().with_clip_rect(area.expand(12.));
+            ui.painter().set(ground, theme::backdrop_shape(area));
+            look().border(&p, area);
+            out
         });
     (shown.should_close() || x, shown.inner)
+}
+/// Small picture of a theme. True when it is chosen.
+pub fn theme_card(ui: &mut Ui, of: &theme::Theme, width: f32) -> bool {
+    let name = t(of.name);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 84.), Sense::click());
+    let on = of.kind == look().kind;
+    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
+    let p = ui.painter();
+    p.rect_filled(r, of.round(9), of.side);
+    of.backdrop(p, r);
+    let font = FontId::new(15., FontFamily::Name(of.fonts().1.into()));
+    line(
+        p,
+        r.left_top() + vec2(14., 21.),
+        width - 28.,
+        name,
+        font,
+        of.gold,
+    );
+    let hot = ui.ctx().animate_bool(resp.id, resp.hovered());
+    let top = r.top() + 40.;
+    let wide = (width - 36.) * 0.6;
+    let first = Rect::from_min_size(pos2(r.left() + 14., top), vec2(wide, 30.));
+    let ink = of.button(p, first, Tone::Primary, hot, false);
+    symbol(p, first.center(), icons::SWORDS, 15., ink);
+    let rest = Rect::from_min_max(
+        first.right_top() + vec2(8., 0.),
+        pos2(r.right() - 14., top + 30.),
+    );
+    let ink = of.button(p, rest, Tone::On, 0., false);
+    symbol(p, rest.center(), icons::MIC, 15., ink);
+    let edge = if on || resp.has_focus() {
+        Stroke::new(2., look().mint)
+    } else {
+        Stroke::new(1., of.edge)
+    };
+    p.rect_stroke(r, of.round(9), edge, StrokeKind::Inside);
+    if on {
+        symbol(
+            p,
+            r.right_top() + vec2(-18., 20.),
+            icons::CHECK,
+            16.,
+            of.mint,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }

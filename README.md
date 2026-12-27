@@ -14,6 +14,7 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Chat:** Raum- und Direktnachrichten, Dateien, Bilder, GIFs, Videos (MP4 mit H.264), Vorschau für Links, Emojis, Reaktionen und Effekte.
 - **Mitschrift mit Namen:** Das Sprachmodell läuft auf dem Server. Jede Stimme kommt einzeln an, deshalb steht der richtige Name an jeder Zeile. Mitgeschrieben wird nur, wer zustimmt. Starten dürfen sie Admins und Personen mit dem Recht „Mitschrift erlauben“, und es läuft immer nur eine auf dem Server.
 - **Sprachen:** Deutsch, Englisch, Französisch, Spanisch, Italienisch, Portugiesisch, Niederländisch, Polnisch, Tschechisch, Rumänisch, Schwedisch und Ukrainisch.
+- **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Eigene Mauszeiger liegen als `zeiger.png` und `hand.png` (oder `.cur`) in `~/.wyrmchime/mauszeiger/` im Ordner `wyrmchime`, `realm`, `vault` oder `pact`.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
 ## Bauen
@@ -28,6 +29,8 @@ Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. 
 ./build.sh build --release        # Linux und macOS
 cargo build --release --locked    # Windows
 ```
+
+Ein Tag wie `v0.2.0`, passend zur Version in `Cargo.toml`, lässt GitHub Actions die Clients für Windows, macOS und Linux bauen, prüfen und als Release bereitstellen.
 
 `build.sh` findet unter Linux auch Opus und SDL2 ohne Entwicklungspakete. Nur der Server ohne Fenster: `cargo build --release --no-default-features --features transcript --locked`. Ohne `--features transcript` fehlt auch die Mitschrift.
 
@@ -127,6 +130,7 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 | `src/transcript.rs` | Mitschrift auf dem Server |
 | `src/web.rs` | Linkvorschau und GIPHY |
 | `src/desktop/` | Fenster, Bedienelemente und Sitzung |
+| `src/desktop/theme.rs` | Designs: Farben, Knöpfe, Rahmen und Mauszeiger |
 
 Die Oberfläche passt sich an: Unter 860 px Breite wechselt sie in ein einspaltiges Layout, ab 360 px ist sie nutzbar.
 
@@ -134,7 +138,7 @@ Noch offen: mobile Apps, automatische Wiederverbindung, IPv6, Hardware-Kodierung
 
 ## Fremde Bestandteile
 
-- Schriften und Symbole: [Inter](assets/Inter-LICENSE.txt), [Noto Color Emoji](assets/NotoColorEmoji-LICENSE.txt) (OFL 1.1) und [Lucide](assets/Lucide-LICENSE.txt).
+- Schriften und Symbole: [Inter](assets/Inter-LICENSE.txt), [Alegreya Sans](assets/AlegreyaSans-LICENSE.txt), [IBM Plex Mono](assets/PlexMono-LICENSE.txt), [Spectral](assets/Spectral-LICENSE.txt), [Noto Color Emoji](assets/NotoColorEmoji-LICENSE.txt) (OFL 1.1) und [Lucide](assets/Lucide-LICENSE.txt).
 - Freistellen der Person: [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) (`assets/person.onnx`, GPL-3.0).
 - Mitschrift: Phonon 2.5 von Fermion Research auf Grundlage von NVIDIA Parakeet TDT 0.6B v3 (CC-BY-4.0). Das Modell wird geladen, nicht mitgeliefert.
 - GIFs: Powered by GIPHY. Es gelten die Bedingungen von GIPHY für den eigenen Schlüssel.

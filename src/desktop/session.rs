@@ -39,6 +39,10 @@ pub struct Profile {
     pub video: video::Settings,
     /// Two letters, or empty for the language of the system.
     pub lang: String,
+    /// One of `theme::ALL`, empty for the first.
+    pub theme: String,
+    /// Always the pointer of the system.
+    pub plain_pointer: bool,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -52,6 +56,8 @@ impl Default for Profile {
             effects: true,
             video: video::Settings::default(),
             lang: String::new(),
+            theme: String::new(),
+            plain_pointer: false,
         }
     }
 }

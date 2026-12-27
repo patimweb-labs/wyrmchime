@@ -80,7 +80,7 @@ pub fn paint(ui: &Ui, t: &TextureHandle, area: Rect, fill: bool, radius: u8) -> 
 fn floating(ui: &mut Ui, at: Pos2, icon: &str, label: &str) -> bool {
     let r = Rect::from_min_size(at, vec2(40., 40.));
     ui.painter()
-        .rect_filled(r, 9, Color32::from_rgba_unmultiplied(11, 20, 26, 190));
+        .rect_filled(r, round(9), look().bg.gamma_multiply(0.75));
     // A child of its own leaves the layout around it alone.
     let mut over = ui.new_child(UiBuilder::new().max_rect(r));
     over.add(icon_btn(icon, label, Tone::Ghost)).clicked()
@@ -134,8 +134,11 @@ impl App {
         let mine = s == (self.v.me, CAM);
         let name = self.v.display(s.0);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
-        ui.painter()
-            .rect_filled(area, radius, if screen { Color32::BLACK } else { TILE });
+        ui.painter().rect_filled(
+            area,
+            radius,
+            if screen { Color32::BLACK } else { look().tile },
+        );
         let key = if mine { MIRROR } else { s };
         if let Some((_, t)) = self.textures.0.get(&key) {
             paint(ui, t, area, !screen, radius);
@@ -143,7 +146,7 @@ impl App {
             let uid = self.v.people.get(&s.0).map_or(0, |p| p.uid);
             let r = (area.height() * 0.2).clamp(12., 44.);
             avatar(ui.painter(), area.center(), r, &name, uid, false);
-            Spinner::new().size(r).color(GOLD).paint_at(
+            Spinner::new().size(r).color(look().gold).paint_at(
                 ui,
                 Rect::from_center_size(area.center() + vec2(0., r * 1.9), vec2(r, r) * 0.8),
             );
@@ -151,7 +154,10 @@ impl App {
         let live = self.active(s.0) && !screen;
         let p = ui.painter();
         if live || resp.hovered() || resp.has_focus() {
-            let edge = Stroke::new(if live { 2.5 } else { 1. }, if live { MINT } else { EDGE });
+            let edge = Stroke::new(
+                if live { 2.5 } else { 1. },
+                if live { look().mint } else { look().edge },
+            );
             p.rect_stroke(area, radius, edge, StrokeKind::Inside);
         }
         // Name on a dark strip, readable on any picture.
@@ -159,19 +165,19 @@ impl App {
             let muted = self.v.people.get(&s.0).is_some_and(|p| p.state & 1 != 0) && !screen;
             let room = area.width() - 24. - if muted { 20. } else { 0. };
             let label = if mine { t("Du").to_owned() } else { name };
-            let mut job = text::LayoutJob::simple_singleline(label, bold(12.5), TEXT);
+            let mut job = text::LayoutJob::simple_singleline(label, bold(12.5), look().text);
             job.wrap = text::TextWrapping::truncate_at_width(room.max(10.));
             let g = p.layout_job(job);
             let extra = if muted || screen { 20. } else { 0. };
             let size = vec2(g.size().x + 14. + extra, 23.);
             let r = Rect::from_min_size(area.left_bottom() + vec2(7., -30.), size);
-            p.rect_filled(r, 6, Color32::from_rgba_unmultiplied(11, 20, 26, 200));
-            p.galley(r.left_center() + vec2(7., -g.size().y / 2.), g, TEXT);
+            p.rect_filled(r, round(6), look().bg.gamma_multiply(0.78));
+            p.galley(r.left_center() + vec2(7., -g.size().y / 2.), g, look().text);
             let at = r.right_center() - vec2(14., 0.);
             if muted {
-                symbol(p, at, icons::MIC_OFF, 13., RED);
+                symbol(p, at, icons::MIC_OFF, 13., look().red);
             } else if screen {
-                symbol(p, at, icons::MONITOR, 13., MINT);
+                symbol(p, at, icons::MONITOR, 13., look().mint);
             }
         }
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -247,7 +253,7 @@ impl App {
             }
         };
         let (rect, _) = ui.allocate_exact_size(vec2(full.x, h), Sense::hover());
-        ui.painter().rect_filled(rect, 0, BG);
+        ui.painter().rect_filled(rect, 0, look().bg);
         self.stage(ui, rect.shrink(12.));
         let (icon, label) = if self.theater {
             (icons::MINIMIZE_2, "Chat wieder zeigen")
@@ -326,11 +332,18 @@ impl App {
                 r.width(),
                 &self.room_name(),
                 bold(13.),
-                TEXT,
+                look().text,
             );
             let n = people(self.v.people.len());
             let small = FontId::proportional(12.);
-            line(ui.painter(), at + vec2(0., 18.), r.width(), &n, small, DIM);
+            line(
+                ui.painter(),
+                at + vec2(0., 18.),
+                r.width(),
+                &n,
+                small,
+                look().dim,
+            );
         }
     }
 
@@ -341,7 +354,7 @@ impl App {
         let w = ui.available_width().min(max * 16. / 9.);
         ui.vertical_centered(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(w, w * 9. / 16.), Sense::hover());
-            ui.painter().rect_filled(r, 10, BG);
+            ui.painter().rect_filled(r, round(10), look().bg);
             if !self.v.camera_error.is_empty() {
                 let e = server_text(&self.v.camera_error);
                 symbol(
@@ -349,7 +362,7 @@ impl App {
                     r.center() - vec2(0., 26.),
                     icons::VIDEO_OFF,
                     26.,
-                    RED,
+                    look().red,
                 );
                 let text = r.shrink2(vec2(24., 0.)).with_min_y(r.center().y);
                 ui.new_child(UiBuilder::new().max_rect(text))
@@ -358,7 +371,7 @@ impl App {
                 paint(ui, t, r, true, 10);
             } else {
                 Spinner::new()
-                    .color(GOLD)
+                    .color(look().gold)
                     .paint_at(ui, Rect::from_center_size(r.center(), vec2(28., 28.)));
             }
         });
@@ -483,14 +496,20 @@ impl App {
             ] {
                 let on = self.profile.video.background == b;
                 let r = card(ui, size, on, t(label));
-                symbol(ui.painter(), r.rect.center() - vec2(0., 8.), icon, 18., DIM);
+                symbol(
+                    ui.painter(),
+                    r.rect.center() - vec2(0., 8.),
+                    icon,
+                    18.,
+                    look().dim,
+                );
                 let font = FontId::proportional(11.5);
                 ui.painter().text(
                     r.rect.center() + vec2(0., 14.),
                     Align2::CENTER_CENTER,
                     t(label),
                     font,
-                    DIM,
+                    look().dim,
                 );
                 if r.clicked() {
                     chosen = Some(b)
@@ -515,7 +534,7 @@ impl App {
                             11.,
                             Color32::from_black_alpha(190),
                         );
-                        symbol(ui.painter(), at.center(), icons::TRASH_2, 12., RED);
+                        symbol(ui.painter(), at.center(), icons::TRASH_2, 12., look().red);
                         if x.on_hover_text(t("Bild entfernen")).clicked() {
                             remove = Some(n.clone());
                             continue;
@@ -527,7 +546,13 @@ impl App {
                 }
             }
             let r = card(ui, size, false, t("Eigene Bilder hinzufügen"));
-            symbol(ui.painter(), r.rect.center(), icons::IMAGE_PLUS, 20., GOLD);
+            symbol(
+                ui.painter(),
+                r.rect.center(),
+                icons::IMAGE_PLUS,
+                20.,
+                look().gold,
+            );
             if r.clicked() && self.picker.is_none() {
                 self.picker = Some(pick(ui.ctx().clone(), || {
                     let files = rfd::FileDialog::new()
@@ -596,7 +621,7 @@ impl App {
             if picks {
                 hint(ui, "Im nächsten Schritt wählst du im Systemdialog ein Fenster oder einen Bildschirm. Alle im Raum können zuschauen.");
             } else {
-                callout(ui, icons::CIRCLE_ALERT, GOLD, "Dein gesamter Hauptbildschirm wird für alle im Raum sichtbar, auch eingeblendete Benachrichtigungen.");
+                callout(ui, icons::CIRCLE_ALERT, look().gold, "Dein gesamter Hauptbildschirm wird für alle im Raum sichtbar, auch eingeblendete Benachrichtigungen.");
             }
             ui.add_space(4.);
             let motion = self.profile.video.motion;
@@ -651,14 +676,14 @@ impl App {
             return;
         }
         Frame::new()
-            .fill(GOLD.gamma_multiply(0.12))
-            .stroke(Stroke::new(1., GOLD.gamma_multiply(0.45)))
-            .corner_radius(11)
+            .fill(look().gold.gamma_multiply(0.12))
+            .stroke(Stroke::new(1., look().gold.gamma_multiply(0.45)))
+            .corner_radius(round(11))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    icon_label(ui, icons::CAPTIONS, 18., GOLD);
+                    icon_label(ui, icons::CAPTIONS, 18., look().gold);
                     ui.add(
                         Label::new(t(
                             "Hier läuft eine Mitschrift. Deine Stimme wird nur mitgeschrieben, wenn du zustimmst.",
@@ -698,12 +723,12 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space((h * 0.5 - 100.).max(4.));
                 let (r, _) = ui.allocate_exact_size(vec2(52., 52.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 26., SIDE);
-                symbol(ui.painter(), r.center(), icons::CAPTIONS, 24., GOLD);
+                ui.painter().circle_filled(r.center(), 26., look().side);
+                symbol(ui.painter(), r.center(), icons::CAPTIONS, 24., look().gold);
                 ui.label(title("Mitschrift", 19.));
                 if self.v.transcript == 2 {
                     hint(ui, "Der Server lädt gerade das Sprachmodell. Das passiert nur einmal.");
-                    ui.add(Spinner::new().color(GOLD));
+                    ui.add(Spinner::new().color(look().gold));
                     return;
                 }
                 hint(ui, "Der Server schreibt mit, wer was sagt: jede Stimme einzeln, mit Namen und Uhrzeit. Nur wer zustimmt, wird mitgeschrieben. Nichts davon wird auf dem Server gespeichert.");
@@ -721,8 +746,8 @@ impl App {
         ui.horizontal(|ui| {
             if running {
                 let (r, _) = ui.allocate_exact_size(vec2(14., 40.), Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.5, RED);
-                ui.label(RichText::new(t("Läuft")).font(bold(13.)).color(RED));
+                ui.painter().circle_filled(r.center(), 4.5, look().red);
+                ui.label(RichText::new(t("Läuft")).font(bold(13.)).color(look().red));
             } else {
                 hint(ui, "Beendet");
             }
@@ -817,15 +842,16 @@ fn time_of(secs: u64) -> String {
 fn card(ui: &mut Ui, size: Vec2, on: bool, label: &str) -> Response {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, label));
-    ui.painter().rect_filled(r, 9, TILE);
+    ui.painter().rect_filled(r, round(9), look().tile);
     let edge = if on {
-        Stroke::new(2., MINT)
+        Stroke::new(2., look().mint)
     } else if resp.hovered() || resp.has_focus() {
-        Stroke::new(1., MINT)
+        Stroke::new(1., look().mint)
     } else {
-        Stroke::new(1., EDGE)
+        Stroke::new(1., look().edge)
     };
-    ui.painter().rect_stroke(r, 9, edge, StrokeKind::Outside);
+    ui.painter()
+        .rect_stroke(r, round(9), edge, StrokeKind::Outside);
     resp.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(label)
 }

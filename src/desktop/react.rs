@@ -40,7 +40,7 @@ fn emoji_button(ui: &mut Ui, e: &str, size: f32) -> Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size * 1.55), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, e));
     if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(r, 7, TILE);
+        ui.painter().rect_filled(r, round(7), look().tile);
     }
     let font = FontId::proportional(size);
     ui.painter()
@@ -159,7 +159,7 @@ impl App {
                 None => {
                     ui.vertical_centered(|ui| {
                         ui.add_space(30.);
-                        ui.add(Spinner::new().color(GOLD));
+                        ui.add(Spinner::new().color(look().gold));
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
                 }
@@ -181,7 +181,11 @@ impl App {
                 }
             });
         // Required by the terms of the service.
-        ui.label(RichText::new("Powered by GIPHY").size(11.).color(DIM));
+        ui.label(
+            RichText::new("Powered by GIPHY")
+                .size(11.)
+                .color(look().dim),
+        );
         if let Some(id) = sent {
             let m = [&[31, self.dm][..], id.as_bytes()].concat();
             self.session.act(Action::Send(m));
@@ -244,17 +248,30 @@ impl App {
                     .allocate_exact_size(vec2(38. + 8. * label.len() as f32, 25.), Sense::click());
                 resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, mine, e));
                 let (fill, edge) = if mine {
-                    (MINT.gamma_multiply(0.18), MINT)
+                    (look().mint.gamma_multiply(0.18), look().mint)
                 } else {
-                    (TILE, if resp.hovered() { MINT } else { EDGE })
+                    (
+                        look().tile,
+                        if resp.hovered() {
+                            look().mint
+                        } else {
+                            look().edge
+                        },
+                    )
                 };
                 let p = ui.painter();
-                p.rect(r, 12, fill, Stroke::new(1., edge), StrokeKind::Inside);
+                p.rect(
+                    r,
+                    round(12),
+                    fill,
+                    Stroke::new(1., edge),
+                    StrokeKind::Inside,
+                );
                 let font = FontId::proportional(15.);
                 let at = r.left_center() + vec2(16., 0.);
                 p.text(at, Align2::CENTER_CENTER, e, font, Color32::WHITE);
                 let at = r.right_center() - vec2(9., 0.);
-                p.text(at, Align2::RIGHT_CENTER, label, bold(12.5), TEXT);
+                p.text(at, Align2::RIGHT_CENTER, label, bold(12.5), look().text);
                 let names: Vec<_> = who
                     .iter()
                     .map(|u| {
@@ -280,10 +297,19 @@ impl App {
         }
         let r = Rect::from_min_size(area.right_top() + vec2(-36., 2.), vec2(32., 28.));
         let resp = ui.interact(r, Id::unique(("react", id)), Sense::click());
-        let edge = if resp.hovered() { MINT } else { EDGE };
-        ui.painter()
-            .rect(r, 8, TILE, Stroke::new(1., edge), StrokeKind::Inside);
-        symbol(ui.painter(), r.center(), icons::SMILE_PLUS, 16., DIM);
+        let edge = if resp.hovered() {
+            look().mint
+        } else {
+            look().edge
+        };
+        ui.painter().rect(
+            r,
+            round(8),
+            look().tile,
+            Stroke::new(1., edge),
+            StrokeKind::Inside,
+        );
+        symbol(ui.painter(), r.center(), icons::SMILE_PLUS, 16., look().dim);
         if resp.on_hover_text(t("Reagieren")).clicked() {
             self.picking.message = Some((id, r.right_bottom()));
             self.picking.emoji.clear();
@@ -382,12 +408,12 @@ fn fly(p: &Painter, area: Rect, t: f32, seed: u32, emoji: &str, name: &str) {
         let size = if i % 2 == 0 { 40. } else { 28. };
         glyph(p, pos2(x, y), emoji, size, ((1. - rise) * 3.).clamp(0., 1.));
         if i == 0 && rise < 1. {
-            let c = TEXT.gamma_multiply(((1. - rise) * 3.).clamp(0., 1.));
+            let c = look().text.gamma_multiply(((1. - rise) * 3.).clamp(0., 1.));
             let g = p.layout_no_wrap(name.to_owned(), bold(12.), c);
             let r = Rect::from_center_size(pos2(x, y + 34.), g.size() + vec2(12., 5.));
             p.rect_filled(
                 r,
-                6,
+                round(6),
                 Color32::from_black_alpha(150).gamma_multiply(1. - rise),
             );
             p.galley(r.center() - g.size() / 2., g, c);
@@ -396,9 +422,9 @@ fn fly(p: &Painter, area: Rect, t: f32, seed: u32, emoji: &str, name: &str) {
 }
 fn draw(p: &Painter, area: Rect, t: f32, seed: u32, kind: u8) {
     let colors = [
-        GOLD,
-        MINT,
-        RED,
+        look().gold,
+        look().mint,
+        look().red,
         Color32::from_rgb(129, 140, 248),
         Color32::from_rgb(244, 114, 182),
         Color32::from_rgb(56, 189, 248),
@@ -508,7 +534,9 @@ fn draw(p: &Painter, area: Rect, t: f32, seed: u32, kind: u8) {
                 let alpha = (q * TAU / 2.).sin();
                 for k in 0..8 {
                     let far = k as f32 * 13.;
-                    let c = GOLD.lerp_to_gamma(Color32::WHITE, 0.5 - k as f32 * 0.06);
+                    let c = look()
+                        .gold
+                        .lerp_to_gamma(Color32::WHITE, 0.5 - k as f32 * 0.06);
                     let c = c.gamma_multiply(alpha * (1. - k as f32 / 8.));
                     let ends = [head - dir * far, head - dir * (far + 13.)];
                     p.line_segment(ends, Stroke::new(3.2 - k as f32 * 0.35, c));
