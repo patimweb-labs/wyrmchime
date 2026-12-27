@@ -1393,7 +1393,11 @@ impl App {
         }
         if rank >= 3 {
             tabs.push("Räume");
-            tabs.push("Einladen")
+            tabs.push("Einladen");
+            tabs.push("Protokoll")
+        }
+        if rank == 4 {
+            tabs.push("Sicherung")
         }
         if rank < 4 {
             tabs.push("Einmalcode")
@@ -1402,8 +1406,12 @@ impl App {
         let (close, done) = modal(ctx, icons::SHIELD, "Rechte und Räume", 410., |ui| {
             self.tab = self.tab.min(tabs.len() - 1);
             if tabs.len() > 1 {
-                if let Some(i) = segments(ui, &tabs, Some(self.tab)) {
-                    self.tab = i
+                // More than three do not fit beside each other in every language.
+                for (row, some) in tabs.chunks(3).enumerate() {
+                    let here = self.tab.checked_sub(row * 3).filter(|i| *i < 3);
+                    if let Some(i) = segments(ui, some, here) {
+                        self.tab = row * 3 + i
+                    }
                 }
                 ui.add_space(8.);
             }
@@ -1414,6 +1422,8 @@ impl App {
                     "Nutzer" => self.users_tab(ui),
                     "Räume" => self.rooms_tab(ui),
                     "Einladen" => self.links_tab(ui),
+                    "Protokoll" => self.log_tab(ui),
+                    "Sicherung" => self.backup_tab(ui),
                     _ => self.claim_tab(ui),
                 })
                 .inner
@@ -1426,15 +1436,94 @@ impl App {
             self.show(next)
         }
     }
-    fn links_tab(&mut self, ui: &mut Ui) -> bool {
-        // Asked once whenever this tab opens.
-        let shown = ui.scope_id().with("asked");
+    /// Asks the server once whenever a tab opens.
+    fn ask_on_opening(&self, ui: &Ui, kind: u8) {
+        let shown = Id::unique(("asked", kind));
         let pass = ui.ctx().cumulative_pass_nr();
-        let last = ui.data_mut(|d| d.get_temp_mut_or(shown, 0u64).to_owned());
+        let last = ui.data_mut(|d| d.get_temp::<u64>(shown).unwrap_or(0));
         ui.data_mut(|d| d.insert_temp(shown, pass));
-        if pass > last + 3 {
-            self.session.act(Action::Send(vec![34]));
+        if last == 0 || pass > last + 3 {
+            self.session.act(Action::Send(vec![kind]));
         }
+    }
+    fn log_tab(&mut self, ui: &mut Ui) -> bool {
+        self.ask_on_opening(ui, 37);
+        hint(
+            ui,
+            "Was Moderatoren und Admins getan haben. Einträge bleiben 90 Tage.",
+        );
+        ui.add_space(4.);
+        for (at, uid, name, what, about) in &self.v.log {
+            let at = jiff::Timestamp::from_second(*at).unwrap_or_default();
+            let at = at.to_zoned(jiff::tz::TimeZone::system());
+            let mut line = t(what).to_owned();
+            if !about.is_empty() {
+                line += " · ";
+                line += t(about);
+            }
+            ui.add(Label::new(line).wrap());
+            hint(
+                ui,
+                &format!("{} · {name} #{uid}", at.strftime("%d.%m. %H:%M")),
+            );
+            ui.add_space(4.);
+        }
+        if self.v.log.is_empty() {
+            hint(ui, "Noch keine Einträge.");
+        }
+        false
+    }
+    fn backup_tab(&mut self, ui: &mut Ui) -> bool {
+        hint(ui, "Enthält Einladung, Serverschlüssel, Rollen, Räume und Chatverlauf. Wer Datei und Passwort hat, kann sich als dein Server ausgeben.");
+        ui.add_space(4.);
+        let w = ui.available_width();
+        if let Some((token, size)) = self.v.backup {
+            hint(ui, "Die Sicherung ist fertig und wartet 15 Minuten.");
+            let save = btn(icons::SAVE, "Speichern", Tone::Primary).width(w);
+            if ui.add(save).clicked() {
+                let day = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+                self.save_file(
+                    ui.ctx(),
+                    &session::Shared {
+                        token,
+                        name: format!("wyrmchime-{day}.wcb"),
+                        size,
+                    },
+                );
+            }
+            return false;
+        }
+        if self.packing == Some(self.v.packed) {
+            ui.add(Spinner::new().size(24.).color(look().gold));
+            return false;
+        }
+        self.packing = None;
+        let hint_text = "Neues Passwort, mindestens 10 Zeichen";
+        field(
+            ui,
+            "secret",
+            icons::KEY_ROUND,
+            &mut self.secret,
+            hint_text,
+            w,
+            true,
+        );
+        ui.add_space(4.);
+        let good = self.secret.len() >= wyrmchime::backup::SHORTEST;
+        let make = btn(icons::LOCK, "Sicherung erstellen", Tone::Primary).width(w);
+        if ui.add_enabled(good, make).clicked() {
+            self.send(36, &self.secret);
+            self.packing = Some(self.v.packed);
+            self.secret.clear();
+        }
+        hint(
+            ui,
+            "Merk dir das Passwort gut: Ohne es ist die Sicherung wertlos.",
+        );
+        false
+    }
+    fn links_tab(&mut self, ui: &mut Ui) -> bool {
+        self.ask_on_opening(ui, 34);
         hint(
             ui,
             "Wer den Link öffnet, kommt mit dem Browser herein, ohne etwas zu installieren.",

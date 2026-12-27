@@ -510,7 +510,7 @@ impl App {
             self.dialog = Dialog::None
         }
     }
-    fn save_file(&mut self, ctx: &Context, f: &Shared) {
+    pub(super) fn save_file(&mut self, ctx: &Context, f: &Shared) {
         if self.picker.is_some() {
             return;
         }

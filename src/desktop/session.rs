@@ -198,6 +198,12 @@ pub struct View {
     /// Invitation links, for admins, and the one just made.
     pub links: Vec<wyrmchime::net::identity::Invite>,
     pub link: String,
+    /// What people with rights did, for admins.
+    pub log: Vec<wyrmchime::net::identity::Deed>,
+    /// A packed backup that waits to be saved.
+    pub backup: Option<(Token, u64)>,
+    /// Counts answers to the wish for a backup.
+    pub packed: u32,
     /// The server can search GIFs.
     pub giphy: bool,
     /// Result of the last search.
@@ -1002,6 +1008,18 @@ impl Call {
                     let host = host.map_or(self.profile.server.as_str(), |h| h.0);
                     format!("https://{host}/#{link}")
                 };
+            }
+            36 => {
+                self.v.packed += 1;
+                self.v.backup = (d.len() == 24).then(|| {
+                    let size = u64::from_be_bytes(d[16..].try_into().unwrap());
+                    (d[..16].try_into().unwrap(), size)
+                });
+            }
+            37 => {
+                if let Ok(all) = serde_json::from_slice(d) {
+                    self.v.log = all
+                }
             }
             34 => {
                 if let Ok(all) = serde_json::from_slice(d) {

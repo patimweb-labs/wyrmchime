@@ -115,6 +115,7 @@ struct Peer {
     voices: u16,
     last_claim: Option<Instant>,
     last_link: Option<Instant>,
+    last_backup: Option<Instant>,
     /// Last link preview, search and effect of this person.
     last_page: Option<Instant>,
     last_search: Option<Instant>,
@@ -182,6 +183,8 @@ struct Hub {
     number: u32,
     /// Days that room messages are kept, 0 for not at all.
     keep: i64,
+    /// The invitation; key and database lie beside it.
+    file: String,
     expired: Instant,
     /// When links were last checked.
     checked: Instant,
@@ -196,6 +199,8 @@ struct Hub {
 }
 /// Lines and state changes from the transcript thread come in like messages.
 const SCRIBE: u8 = 200;
+/// A finished backup, or none, for the person in this slot.
+const BACKUP: u8 = 203;
 pub fn run(addr: &str, file: &str) -> Result<()> {
     let minimum = |name| -> Result<i32> {
         let n = std::env::var(name).unwrap_or_else(|_| "0".into()).parse()?;
@@ -261,6 +266,7 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
         // Continues after a restart, so no number is given twice.
         number: now() as u32,
         keep,
+        file: file.into(),
         expired: Instant::now(),
         checked: Instant::now(),
         rooms,
@@ -278,6 +284,10 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
         }
         if msg[0] == 0 && msg[1] == web::FOUND {
             hub.found(&msg[2..]);
+            continue;
+        }
+        if msg[0] == 0 && msg[1] == BACKUP {
+            hub.packed(msg[2] as usize, &msg[3..]);
             continue;
         }
         if msg[0] == 0 && msg[1] == files::ARRIVED {
@@ -307,6 +317,7 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
             // In a lively round, numbers run ahead of the clock.
             hub.number = hub.number.max(identity::chat_last());
             hub.expire();
+            crate::backup::start(file)?;
             loaded = true;
         }
         hub.handle(msg[0] as usize, msg[1], &msg[2..]);
@@ -783,9 +794,52 @@ impl Hub {
             }
         }
     }
-    fn show_links(&self, id: usize) {
-        let mut all = identity::links(now()).unwrap_or_default();
-        // Has to fit into one message.
+    /// Notes what somebody with rights did.
+    fn note(&self, id: usize, what: &str, about: &str) {
+        let p = &self.peers[id].person;
+        let deed = (now(), p.uid, p.name.clone(), what.into(), about.into());
+        if let Err(e) = identity::log_add(&deed) {
+            eprintln!("Protokoll: {e}")
+        }
+    }
+    /// Packs a backup beside the hub, because the password takes its time.
+    fn pack(&self, id: usize, password: String) {
+        let (file, done) = (self.file.clone(), self.net.injector());
+        let uid = self.peers[id].person.uid;
+        std::thread::spawn(move || {
+            let made = crate::backup::pack(&file, &password).and_then(|data| {
+                let size = data.len() as u64;
+                let e = files::Entry::new(String::new(), size, id as u8, uid, 0, (id as u8, uid));
+                let e = e.lasting(Duration::from_secs(900));
+                Ok((files::store(e, &data)?, size))
+            });
+            let mut m = vec![0, BACKUP, id as u8];
+            m.extend(uid.to_be_bytes());
+            match made {
+                Ok((token, size)) => {
+                    m.extend(token);
+                    m.extend(size.to_be_bytes());
+                }
+                Err(e) => eprintln!("Sicherung: {e:#}"),
+            }
+            let _ = done.blocking_send(m);
+        });
+    }
+    /// Number of the person, then token and size unless it failed.
+    fn packed(&self, id: usize, d: &[u8]) {
+        let p = &self.peers[id].person;
+        if p.rank() != 4 || d[..8] != p.uid.to_be_bytes() {
+            return;
+        }
+        if d.len() > 8 {
+            self.send(id, [&[36][..], &d[8..]].concat())
+        } else {
+            self.notice(id, "Die Sicherung ist fehlgeschlagen.");
+            self.send(id, vec![36])
+        }
+    }
+    /// Sends a list, without its end if it does not fit into one message.
+    fn list<T: Serialize>(&self, id: usize, kind: u8, mut all: Vec<T>) {
         let list = loop {
             let list = serde_json::to_vec(&all).unwrap_or_default();
             if list.len() < HISTORY_SIZE {
@@ -793,7 +847,10 @@ impl Hub {
             }
             all.pop();
         };
-        self.send(id, [&[34][..], &list].concat())
+        self.send(id, [&[kind][..], &list].concat())
+    }
+    fn show_links(&self, id: usize) {
+        self.list(id, 34, identity::links(now()).unwrap_or_default())
     }
     fn handle(&mut self, id: usize, kind: u8, d: &[u8]) {
         if self.checked.elapsed() >= Duration::from_secs(30) {
@@ -1173,6 +1230,7 @@ impl Hub {
                         people: vec![],
                     },
                 );
+                self.note(id, "Raum erstellt", name);
                 self.directory()
             }
             18 if d.len() == 1 && acl & 7 >= 3 => {
@@ -1189,7 +1247,9 @@ impl Hub {
                         self.notice(j, "Der Raum wurde gelöscht.")
                     }
                 }
-                self.rooms.remove(&d[0]);
+                if let Some(r) = self.rooms.remove(&d[0]) {
+                    self.note(id, "Raum gelöscht", &r.name)
+                }
                 self.directory()
             }
             22 => {
@@ -1201,6 +1261,8 @@ impl Hub {
                     self.notice(id, "In einem anderen Raum läuft schon eine Mitschrift.");
                 } else if on && self.transcript_state(room) == 0 {
                     self.writing.insert(room);
+                    let name = self.rooms[&room].name.clone();
+                    self.note(id, "Mitschrift gestartet", &name);
                     self.peers[id].person.state |= AGREES;
                     self.announce(id);
                 } else if !on {
@@ -1228,7 +1290,8 @@ impl Hub {
                 p.last_claim = Some(Instant::now());
                 let uid = p.person.uid;
                 if identity::claim(uid, d) == 1 {
-                    self.refresh(id, uid, 4)
+                    self.refresh(id, uid, 4);
+                    self.note(id, "Server übernommen", "")
                 } else {
                     self.notice(id, "Code ungültig oder bereits vergeben.")
                 }
@@ -1236,14 +1299,15 @@ impl Hub {
             // Invitation links: make one, list them, take one back.
             33 if d.len() >= 2 && acl & 7 >= 3 => {
                 let hours = u16::from_be_bytes([d[0], d[1]]);
-                let label = valid(&d[2..], 60).unwrap_or("").trim();
+                let label = valid(&d[2..], 60).unwrap_or("").trim().to_owned();
                 if !(1..=LINK_HOURS).contains(&hours) || soon(&mut p.last_link, 500) {
                     self.notice(id, "Bitte kurz warten.");
                     return;
                 }
                 let (uid, t) = (p.person.uid, now());
-                match identity::link_make(uid, label, t, t + hours as i64 * 3600) {
+                match identity::link_make(uid, &label, t, t + hours as i64 * 3600) {
                     Ok(link) => {
+                        self.note(id, "Einladungslink erstellt", &label);
                         // Without an address the app takes that of the server.
                         let page = std::env::var("WYRMCHIME_WEB").unwrap_or_default();
                         let page = page.trim_end_matches('/');
@@ -1264,9 +1328,26 @@ impl Hub {
                     self.notice(id, "Datenbankfehler.");
                     return;
                 }
+                let all = identity::links(now()).unwrap_or_default();
+                let label = all.iter().find(|l| l.id == link).map(|l| l.label.clone());
+                self.note(id, "Einladungslink widerrufen", &label.unwrap_or_default());
                 self.check_links();
                 self.show_links(id)
             }
+            36 if acl & 7 == 4 => {
+                let password = valid(d, 200).map(str::to_owned);
+                let Some(password) = password.filter(|p| p.len() >= crate::backup::SHORTEST) else {
+                    return;
+                };
+                if soon(&mut p.last_backup, 5000) {
+                    self.notice(id, "Bitte kurz warten.");
+                    self.send(id, vec![36]);
+                    return;
+                }
+                self.note(id, "Sicherung geladen", "");
+                self.pack(id, password)
+            }
+            37 if acl & 7 >= 3 => self.list(id, 37, identity::log_read().unwrap_or_default()),
             7 => {
                 if let Some(cmd) = valid(d, 80) {
                     self.manage(id, cmd)
@@ -1303,9 +1384,16 @@ impl Hub {
             );
             return;
         }
+        let what = ACTIONS.iter().find(|a| a.0 == op).map_or("", |a| a.1);
+        let name = self.peers.iter().find(|p| p.person.uid == uid);
+        let about = match name {
+            Some(p) => format!("{} #{uid}", p.person.name),
+            None => format!("#{uid}"),
+        };
         match decide(rank, old, op) {
             Some(Decision::Update(new)) => {
                 if identity::change(uid, old, new) == 1 {
+                    self.note(id, what, &about);
                     self.refresh(id, uid, new)
                 } else {
                     self.notice(id, "Datenbankfehler.")
@@ -1323,6 +1411,9 @@ impl Hub {
                         moved = true;
                     }
                 }
+                if moved {
+                    self.note(id, what, &about)
+                }
                 self.notice(
                     id,
                     if moved {
@@ -1336,6 +1427,7 @@ impl Hub {
                 self.notice(id, "Die Person hat zu diesem Raum keinen Zugang.")
             }
             Some(Decision::Kick) => {
+                self.note(id, what, &about);
                 for j in 1..65 {
                     if self.peers[j].person.uid == uid {
                         self.disconnect(j, KICKED)

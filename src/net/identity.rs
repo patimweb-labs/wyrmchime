@@ -27,6 +27,7 @@ pub fn init(file: &str) -> Result<()> {
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE, rights INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS chat_room ON chat(room,id);
+ CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, what TEXT NOT NULL, about TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS links(id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, label TEXT NOT NULL, maker INTEGER NOT NULL, made INTEGER NOT NULL, ends INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS guests(uid INTEGER PRIMARY KEY, link INTEGER NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_owner ON users(rights) WHERE rights=4;")?;
@@ -326,4 +327,39 @@ pub fn admit(signed: &[u8], proof: &[u8; 96], link: &str) -> Result<i64> {
     };
     tx.commit()?;
     Ok(uid)
+}
+
+/// Copies the whole database into an empty file.
+pub fn snapshot(to: &std::path::Path) -> Result<()> {
+    let to = to.to_str().context("path")?;
+    store().db.execute("VACUUM INTO ?1", [to])?;
+    Ok(())
+}
+pub fn today() -> Result<String> {
+    let s = store();
+    Ok(s.db.query_row("SELECT date('now','localtime')", [], |r| r.get(0))?)
+}
+/// Time, number and name of the person, what they did, and to whom or what.
+pub type Deed = (i64, i64, String, String, String);
+/// Notes are kept for 90 days.
+pub fn log_add(d: &Deed) -> Result<()> {
+    let mut s = store();
+    let tx = s.db.transaction()?;
+    tx.execute("DELETE FROM log WHERE at<?1", [d.0 - 90 * 24 * 3600])?;
+    tx.execute(
+        "INSERT INTO log(at,uid,name,what,about) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![d.0, d.1, d.2, d.3, d.4],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+/// The newest first.
+pub fn log_read() -> Result<Vec<Deed>> {
+    let s = store();
+    let mut q =
+        s.db.prepare("SELECT at,uid,name,what,about FROM log ORDER BY id DESC LIMIT 200")?;
+    let all = q.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    Ok(all.collect::<rusqlite::Result<_>>()?)
 }

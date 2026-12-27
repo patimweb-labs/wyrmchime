@@ -1,6 +1,6 @@
 # Wyrmchime
 
-Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopclient stecken in einem Rust-Programm für Windows, macOS und Linux. Der Server braucht nur einen einzigen UDP-Port und nimmt bis zu 64 Verbindungen an.
+Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopclient stecken in einem Rust-Programm für Windows, macOS und Linux. Wer nichts installieren will, kommt per Einladungslink mit dem Browser dazu. Der Server braucht nur einen einzigen Port und nimmt bis zu 64 Verbindungen an.
 
 ![Raum mit Kameras und Chat](docs/main.png)
 
@@ -52,7 +52,7 @@ docker compose cp wyrmchime:/data/einladung.wc .
 Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflows/deploy.yml` den Server auf den eigenen Rechner nach `/opt/docker_files/wyrmchime_data`. Die `.env` dort bleibt unverändert.
 
 1. Beim ersten Start entstehen die Einladung `einladung.wc`, der private Schlüssel `einladung.wc.key` und die Datenbank `einladung.wc.sqlite3`. Nur die Einladung wird verteilt, und zwar über einen vertraulichen Kanal.
-2. UDP 7443 zum Server weiterleiten.
+2. UDP 7443 zum Server weiterleiten. TCP 7443 ist der Web-Client, siehe unten.
 3. Im Protokoll steht `WYRMCHIME_ADMIN_CODE=WC-…`. Im Client über das Schild-Symbol unter **Einmalcode** einlösen. Danach bist du Inhaber und der Code ist verbraucht.
 
 | Variable | Wirkung |
@@ -60,6 +60,8 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 | `WYRMCHIME_SPIELRANG`, `WYRMCHIME_RATSRANG` | Mindestrolle für Spielrunde und Ratssaal: 0 Gast, 1 Mitglied, 2 Moderator, 3 Admin, 4 Inhaber |
 | `WYRMCHIME_MITSCHRIFT` | `1` bietet die Mitschrift an. Beim ersten Start werden etwa 670 MB Modell geladen und geprüft. Braucht gut 1 GB Arbeitsspeicher |
 | `WYRMCHIME_MODELL` | Ordner mit dem Modell, sonst `modell` neben der Einladung |
+| `WYRMCHIME_WEB` | Adresse des Web-Clients für Einladungslinks, sonst die des Servers mit `https`. `0` schaltet ihn aus |
+| `WYRMCHIME_SICHERUNGEN` | So viele tägliche Sicherungen bleiben erhalten (7). `0` schaltet sie aus |
 | `WYRMCHIME_VERLAUF` | So viele Tage bleiben Nachrichten an einen Raum gespeichert (30). `0` speichert nichts. Private Nachrichten und Dateien stehen nie im Verlauf |
 | `WYRMCHIME_VORSCHAU` | `0` schaltet die Vorschau für Links aus |
 | `GIPHY_API_KEY` | Schlüssel für die GIF-Suche. Ohne ihn fehlt der Reiter |
@@ -68,6 +70,18 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 | `WYRMCHIME_PORT` | Nach außen sichtbarer Port (nur Docker Compose) |
 | `WYRMCHIME_PROFILE` | Ordner für die Einstellungen des Clients |
 | `WYRMCHIME_IDENTITY` | Datei mit dem Geräteschlüssel des Clients |
+
+### Web-Client
+
+Auf TCP 7443 liegt eine Seite für den Browser. Browser geben Mikrofon und Kamera nur über HTTPS frei, davor gehört also ein Proxy wie nginx mit Zertifikat und eingeschalteten WebSockets. Admins erstellen die Links unter **Rechte und Räume → Einladen**. Läuft ein Link ab oder wird er widerrufen, verlieren Gäste, die darüber kamen, den Zugang. Wer eine Rolle bekommen hat, bleibt. Im Browser läuft der Ton über TCP und stockt auf schlechten Leitungen eher als in der App.
+
+### Sicherung
+
+Der Server legt jeden Tag eine Kopie von Einladung, Schlüssel und Datenbank in `einladung.wc.sicherungen` ab. Gegen einen Ausfall der Festplatte hilft nur eine Kopie an einem anderen Ort: Der Inhaber lädt sie unter **Rechte und Räume → Sicherung**, verschlüsselt mit einem Passwort. So kommt sie auf einen neuen Server:
+
+```bash
+wyrmchime restore wyrmchime-2026-12-27.wcb einladung.wc
+```
 
 ## Client
 
@@ -90,11 +104,15 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 - Namen mit unsichtbaren oder die Schreibrichtung ändernden Zeichen werden abgelehnt. Im Chat steht die vom Server vergebene Nutzer-ID neben dem Namen.
 - Dateien erreichen nur die Personen, die auch die Nachricht sehen. Sie werden nach einem Tag und bei jedem Neustart gelöscht.
 - Vorschauen und GIFs holt der Server. Fremde Seiten sehen daher nie die Adresse eines Mitglieds, und der Server ruft nur öffentliche IPv4-Adressen auf, nie das eigene Netz.
+- Von Einladungslinks speichert der Server nur eine Prüfsumme. Browser weisen sich wie Geräte mit einem Ed25519-Schlüssel aus, den die Seite nicht auslesen kann.
+- Was Moderatoren und Admins tun, steht 90 Tage im Protokoll.
 - Eine Bildschirmfreigabe beginnt nur nach eigenem Klick und Zuschauen nur nach eigener Zustimmung.
 
 **Was nicht geschützt ist**
 
 - Es gibt keine Ende-zu-Ende-Verschlüsselung. Wer den Server betreibt, kann Sprache, Bilder, Dateien und auch Direktnachrichten mitlesen.
+- Der Web-Client ist nur so vertraulich wie das HTTPS des Proxys davor. Der hybride Schlüsselaustausch gilt nur für die App.
+- Tägliche Sicherungen liegen unverschlüsselt neben den Originalen.
 - Dateien werden nicht auf Schadsoftware geprüft.
 - Nachrichten an einen Raum stehen unverschlüsselt in der Datenbank des Servers, bis sie ablaufen oder der Raum gelöscht wird.
 - Die Mitschrift bleibt im Arbeitsspeicher des Servers, aber alle im Raum können sie bei sich speichern.
@@ -127,6 +145,8 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 | `src/net/` | QUIC-Transport, Anmeldung, Identitäten und Datenbank |
 | `src/audio/` | Geräte, Opus, Jitterpuffer und Echofilter (AEC3) |
 | `src/video/` | Kamera, H.264, Hintergründe und Videoplayer |
+| `src/gate/` | Web-Client: Seite, WebSocket, Dateien |
+| `src/backup.rs` | Sicherung und Wiederherstellung |
 | `src/update.rs` | Updates suchen, prüfen und einspielen |
 | `src/keys.rs` | Taste für Push-to-Talk, auch außerhalb des Fensters |
 | `src/screen.rs` | Bildschirmaufnahme mit angepasster Bildrate |

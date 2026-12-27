@@ -123,6 +123,9 @@ struct App {
     updater: Updater,
     /// Name and life of the next invitation link.
     guest: String,
+    /// Password for a backup, and the answers seen when it was asked for.
+    secret: String,
+    packing: Option<u32>,
     days: usize,
     /// The session tells about new messages.
     telling: bool,
@@ -191,6 +194,8 @@ impl App {
             pointers: Default::default(),
             updater: Default::default(),
             guest: String::new(),
+            secret: String::new(),
+            packing: None,
             days: 1,
             telling: false,
             search_at: Instant::now(),

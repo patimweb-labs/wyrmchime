@@ -344,7 +344,7 @@ fn tuning(host: bool) -> Arc<TransportConfig> {
     t.datagram_send_buffer_size(if host { 12000 } else { 2000 });
     Arc::new(t)
 }
-fn save(path: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn save(path: &str, bytes: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {

@@ -842,3 +842,69 @@ fn browsers_come_in_with_a_link_and_leave_with_it() {
     drop((a, member, s));
     let _ = std::fs::remove_dir_all(path);
 }
+#[test]
+fn backups_restore_the_server_and_deeds_are_noted() {
+    let (s, path) = temporary("backup");
+    let mut a = s.connect("a");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    let mut b = s.connect("b");
+    b.get(3, "Mira");
+    a.command("admin 2", "Admin");
+    a.send(17, b"\x00Drachenhort");
+    a.get(13, "Drachenhort");
+    // Admins read the log, but only the owner gets the server's key.
+    b.send(37, b"");
+    let log = String::from_utf8(b.get(37, "")).unwrap();
+    assert!(
+        log.contains("Raum erstellt") && log.contains("Drachenhort") && log.contains("Mira #2")
+    );
+    b.send(36, "ein langes Passwort".as_bytes());
+    b.absent(36);
+    a.command("mitglied 2", "Mitglied");
+    b.send(37, b"");
+    b.absent(37);
+    a.send(36, b"kurz");
+    a.absent(36);
+    a.send(36, "ein langes Passwort".as_bytes());
+    let d = a.get(36, "");
+    let size = u64::from_be_bytes(d[16..].try_into().unwrap());
+    let packed = path.join("kopie.wcb");
+    let job = Job::Download(Some(packed.clone()));
+    assert!(a.run(d[..16].try_into().unwrap(), size, job).finished());
+    // The daily copy lies beside the originals.
+    let days = path.join("test.wc.sicherungen");
+    let day = std::fs::read_dir(days)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read_dir(day).unwrap().count(), 3);
+    drop((a, b, s));
+    let new = path.join("neu");
+    std::fs::create_dir(&new).unwrap();
+    let restore = |password: &str| {
+        Command::new(env!("CARGO_BIN_EXE_wyrmchime"))
+            .arg("restore")
+            .args([&packed, &new.join("test.wc")])
+            .env("WYRMCHIME_PASSWORT", password)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!restore("falsches Passwort"));
+    assert!(restore("ein langes Passwort"));
+    // Never over an existing server.
+    assert!(!restore("ein langes Passwort"));
+    std::fs::copy(path.join("a"), new.join("a")).unwrap();
+    let s = Server::start(new);
+    assert!(s.code.is_none());
+    let mut a = s.connect("a");
+    a.get(3, "\"rights\":4");
+    a.get(13, "Drachenhort");
+    drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+}
