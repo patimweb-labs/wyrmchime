@@ -2,7 +2,8 @@ name: Deploy wyrmchime
 
 # Bringt den Server auf den Homeserver: überträgt den Quelltext per SSH nach
 # /opt/docker_files/wyrmchime_data, baut dort das Abbild und startet es mit
-# docker compose. Nach außen braucht es nur einen UDP-Port (WYRMCHIME_PORT).
+# docker compose. Nach außen braucht es nur einen Port (WYRMCHIME_PORT): UDP für
+# die App, TCP für den Web-Client hinter einem Proxy mit HTTPS.
 #
 # Geheimnisse, schon auf Benutzerebene in Gitea hinterlegt:
 #   SSH_HOST, SSH_USERNAME, SSH_PASSWORD
@@ -15,6 +16,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
+      - 'assets/lang.tsv'
       - 'Cargo.*'
       - 'build.rs'
       - 'Dockerfile'
@@ -42,7 +44,7 @@ jobs:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           password: ${{ secrets.SSH_PASSWORD }}
-          source: src,Cargo.toml,Cargo.lock,build.rs,Dockerfile,.dockerignore,docker-compose.yml,.env.example
+          source: src,assets/lang.tsv,assets/Inter-Regular.ttf,assets/Inter-SemiBold.ttf,assets/lucide.ttf,Cargo.toml,Cargo.lock,build.rs,Dockerfile,.dockerignore,docker-compose.yml,.env.example
           target: /opt/docker_files/wyrmchime_data/neu
           rm: true
 

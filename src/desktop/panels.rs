@@ -1392,7 +1392,8 @@ impl App {
             tabs.push("Nutzer")
         }
         if rank >= 3 {
-            tabs.push("Räume")
+            tabs.push("Räume");
+            tabs.push("Einladen")
         }
         if rank < 4 {
             tabs.push("Einmalcode")
@@ -1412,6 +1413,7 @@ impl App {
                 .show(ui, |ui| match tabs[self.tab] {
                     "Nutzer" => self.users_tab(ui),
                     "Räume" => self.rooms_tab(ui),
+                    "Einladen" => self.links_tab(ui),
                     _ => self.claim_tab(ui),
                 })
                 .inner
@@ -1423,6 +1425,97 @@ impl App {
         if let Some(next) = self.next.take() {
             self.show(next)
         }
+    }
+    fn links_tab(&mut self, ui: &mut Ui) -> bool {
+        // Asked once whenever this tab opens.
+        let shown = ui.scope_id().with("asked");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let last = ui.data_mut(|d| d.get_temp_mut_or(shown, 0u64).to_owned());
+        ui.data_mut(|d| d.insert_temp(shown, pass));
+        if pass > last + 3 {
+            self.session.act(Action::Send(vec![34]));
+        }
+        hint(
+            ui,
+            "Wer den Link öffnet, kommt mit dem Browser herein, ohne etwas zu installieren.",
+        );
+        ui.add_space(4.);
+        let w = ui.available_width();
+        ui.add(
+            TextEdit::singleline(&mut self.guest)
+                .hint_text(t("Für wen? (freiwillig)"))
+                .char_limit(30)
+                .margin(Margin::symmetric(10, 9))
+                .desired_width(w),
+        );
+        if let Some(i) = segments(ui, &["1 Tag", "7 Tage", "30 Tage"], Some(self.days)) {
+            self.days = i
+        }
+        let make = btn(icons::TICKET, "Link erstellen", Tone::Primary).width(w);
+        if ui.add(make).clicked() {
+            let hours = [24u16, 24 * 7, 24 * 30][self.days];
+            let mut m = vec![33];
+            m.extend(hours.to_be_bytes());
+            m.extend(self.guest.trim().as_bytes());
+            self.session.act(Action::Send(m));
+            self.guest.clear();
+        }
+        if !self.v.link.is_empty() {
+            ui.add_space(4.);
+            ui.add(Label::new(RichText::new(&self.v.link).color(look().mint)).wrap());
+            hint(ui, "Der Link wird nur jetzt angezeigt.");
+            if ui
+                .add(btn(icons::COPY, "Link kopieren", Tone::Plain).width(w))
+                .clicked()
+            {
+                ui.ctx().copy_text(self.v.link.clone());
+                self.say(t("Link kopiert."));
+            }
+        }
+        ui.add_space(8.);
+        let now = jiff::Timestamp::now().as_second();
+        for l in self.v.links.clone() {
+            let over = l.revoked || l.ends <= now;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !over
+                        && ui
+                            .add(icon_btn(icons::TRASH_2, "Widerrufen", Tone::Off))
+                            .clicked()
+                    {
+                        let m = [&[35][..], &l.id.to_be_bytes()].concat();
+                        self.session.act(Action::Send(m));
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        let name = if l.label.is_empty() {
+                            t("Ohne Namen")
+                        } else {
+                            &l.label
+                        };
+                        let color = if over { look().dim } else { look().text };
+                        ui.add(Label::new(RichText::new(name).color(color)).truncate());
+                        let state = if l.revoked {
+                            t("widerrufen").to_owned()
+                        } else if over {
+                            t("abgelaufen").to_owned()
+                        } else {
+                            let at = jiff::Timestamp::from_second(l.ends).unwrap_or_default();
+                            let at = at.to_zoned(jiff::tz::TimeZone::system());
+                            tf("bis {}", &[&at.strftime("%d.%m. %H:%M").to_string()])
+                        };
+                        let people = match l.guests {
+                            1 => t("1 Person").to_owned(),
+                            n => tf("{} Personen", &[&n.to_string()]),
+                        };
+                        hint(ui, &format!("{state} · {people}"));
+                    });
+                });
+            });
+        }
+        if !self.v.links.is_empty() {
+            hint(ui, "Widerrufen trennt auch Gäste, die über den Link gekommen sind. Mitglieder bleiben.");
+        }
+        false
     }
     fn new_room_dialog(&mut self, ctx: &Context) {
         let (close, done) = modal(ctx, icons::DOOR_OPEN, "Neuer Raum", 380., |ui| {

@@ -27,6 +27,8 @@ pub fn init(file: &str) -> Result<()> {
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE, rights INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS chat_room ON chat(room,id);
+ CREATE TABLE IF NOT EXISTS links(id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, label TEXT NOT NULL, maker INTEGER NOT NULL, made INTEGER NOT NULL, ends INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS guests(uid INTEGER PRIMARY KEY, link INTEGER NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_owner ON users(rights) WHERE rights=4;")?;
     let has_owner: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM users WHERE rights=4)",
@@ -204,4 +206,124 @@ fn chat_forget(room: u8) -> Result<()> {
         .db
         .execute("DELETE FROM chat WHERE room=?1", [room])?;
     Ok(())
+}
+
+/// An invitation link as admins see it. The link itself is never stored.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct Invite {
+    pub id: i64,
+    pub label: String,
+    /// Seconds since 1970.
+    pub ends: i64,
+    pub revoked: bool,
+    /// How many people came in with it.
+    pub guests: i64,
+}
+fn hash(link: &str) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, link.as_bytes())
+        .as_ref()
+        .to_vec()
+}
+/// Makes a link. Its secret part is only known to whoever gets it now.
+pub fn link_make(maker: i64, label: &str, now: i64, ends: i64) -> Result<String> {
+    use base64::Engine;
+    let mut raw = [0; 18];
+    getrandom::getrandom(&mut raw).map_err(|_| anyhow::anyhow!("RNG"))?;
+    let link = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+    store().db.execute(
+        "INSERT INTO links(hash,label,maker,made,ends) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![hash(&link), label, maker, now, ends],
+    )?;
+    Ok(link)
+}
+/// The newest first. Those that ended long ago are left out.
+pub fn links(now: i64) -> Result<Vec<Invite>> {
+    let s = store();
+    let mut q = s.db.prepare(
+        "SELECT id,label,ends,revoked,(SELECT COUNT(*) FROM guests WHERE link=links.id)
+         FROM links WHERE ends>?1 ORDER BY id DESC LIMIT 60",
+    )?;
+    let all = q.query_map([now - 7 * 24 * 3600], |r| {
+        Ok(Invite {
+            id: r.get(0)?,
+            label: r.get(1)?,
+            ends: r.get(2)?,
+            revoked: r.get(3)?,
+            guests: r.get(4)?,
+        })
+    })?;
+    Ok(all.collect::<rusqlite::Result<_>>()?)
+}
+pub fn link_revoke(id: i64) -> Result<bool> {
+    let n = store()
+        .db
+        .execute("UPDATE links SET revoked=1 WHERE id=?1", [id])?;
+    Ok(n == 1)
+}
+/// Someone without a role who came with a link that is no longer valid.
+pub fn lapsed(uid: i64, now: i64) -> bool {
+    store()
+        .db
+        .query_row(
+            "SELECT 1 FROM users JOIN guests ON guests.uid=users.id JOIN links ON links.id=link
+             WHERE users.id=?1 AND rights%8=0 AND (revoked=1 OR ends<=?2)",
+            [uid, now],
+            |_| Ok(()),
+        )
+        .is_ok()
+}
+/// Login of a browser: with a valid link, or as someone who may come back.
+/// Unknown keys leave no trace unless their link is good.
+pub fn admit(signed: &[u8], proof: &[u8; 96], link: &str) -> Result<i64> {
+    let key = &proof[..32];
+    signature::UnparsedPublicKey::new(&signature::ED25519, key)
+        .verify(signed, &proof[32..])
+        .map_err(|_| anyhow::anyhow!("identity"))?;
+    let now = crate::server::now();
+    let mut s = store();
+    let tx = s.db.transaction()?;
+    let known: Option<(i64, i32)> = tx
+        .query_row("SELECT id,rights FROM users WHERE key=?1", [key], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .ok();
+    let valid: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM links WHERE hash=?1 AND revoked=0 AND ends>?2",
+            rusqlite::params![hash(link), now],
+            |r| r.get(0),
+        )
+        .ok();
+    let uid = match (known, valid) {
+        (known, Some(link)) => {
+            let uid = match known {
+                Some((uid, _)) => uid,
+                None => {
+                    tx.execute("INSERT INTO users(key) VALUES(?1)", [key])?;
+                    tx.last_insert_rowid()
+                }
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO guests VALUES(?1,?2)",
+                rusqlite::params![uid, link],
+            )?;
+            uid
+        }
+        (Some((uid, rights)), None) => {
+            let open = tx
+                .query_row(
+                    "SELECT 1 FROM guests JOIN links ON links.id=link
+                     WHERE uid=?1 AND revoked=0 AND ends>?2",
+                    [uid, now],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            ensure!(rights % 8 > 0 || open, LINK_ENDED);
+            uid
+        }
+        (None, None) if link.is_empty() => bail!(NO_LINK),
+        (None, None) => bail!(LINK_ENDED),
+    };
+    tx.commit()?;
+    Ok(uid)
 }

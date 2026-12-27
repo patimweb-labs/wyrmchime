@@ -271,6 +271,78 @@ async fn pour(
     to.finish()?;
     Ok(())
 }
+/// Where an upload comes from.
+pub(crate) enum Input {
+    Quic(quinn::RecvStream),
+    Web(axum::body::BodyDataStream),
+}
+impl Input {
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        Ok(match self {
+            Input::Quic(s) => s.read_chunk(CHUNK, true).await?.map(|c| c.bytes),
+            Input::Web(s) => futures_util::StreamExt::next(s).await.transpose()?,
+        })
+    }
+}
+/// Stores an upload that was allowed before, and reports it to the hub.
+pub(crate) async fn accept(
+    token: Token,
+    from: Option<u8>,
+    mut input: Input,
+    events: Sender,
+) -> Result<()> {
+    let store = STORE.get().context("store")?;
+    let (size, slot) = {
+        let mut files = store.files.lock().unwrap();
+        let e = files.get_mut(&token).context("unknown")?;
+        ensure!(from.is_none_or(|s| s == e.slot) && e.state == State::Allowed);
+        e.state = State::Receiving;
+        (e.size, e.slot)
+    };
+    // Whatever goes wrong from here on, nothing stays behind.
+    struct Guard<'a>(&'a Store, Token, bool);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                self.0.remove(&self.1)
+            }
+        }
+    }
+    let mut guard = Guard(store, token, false);
+    let mut options = disk::OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .create_new(true)
+        .write(true)
+        .open(store.path(&token))
+        .await?;
+    let mut got = 0;
+    while let Some(part) = timeout(IDLE, input.next()).await?? {
+        got += part.len() as u64;
+        ensure!(got <= size, "too long");
+        file.write_all(&part).await?;
+    }
+    file.flush().await?;
+    ensure!(got == size, "short");
+    if let Some(e) = store.files.lock().unwrap().get_mut(&token) {
+        e.state = State::Ready;
+        e.made = Instant::now();
+    }
+    events
+        .send([&[0, ARRIVED, slot][..], &token].concat())
+        .await?;
+    guard.2 = true;
+    Ok(())
+}
+/// A complete file that has not expired, and its size.
+pub(crate) async fn open(token: &Token) -> Result<(disk::File, u64)> {
+    let store = STORE.get().context("store")?;
+    let e = get(token)
+        .filter(|e| e.state == State::Ready && e.made.elapsed() < e.life)
+        .context("unknown")?;
+    Ok((disk::File::open(store.path(token)).await?, e.size))
+}
 /// Server side of one stream.
 pub(super) async fn serve(
     c: Connection,
@@ -279,67 +351,24 @@ pub(super) async fn serve(
     slot: u8,
     events: Sender,
 ) -> Result<()> {
-    let store = STORE.get().context("store")?;
     let mut head = [0; 17];
     timeout(IDLE, input.read_exact(&mut head)).await??;
     let token: Token = head[1..].try_into()?;
     match head[0] {
         1 => {
-            let size = {
-                let mut files = store.files.lock().unwrap();
-                let e = files.get_mut(&token).context("unknown")?;
-                ensure!(e.slot == slot && e.state == State::Allowed);
-                e.state = State::Receiving;
-                e.size
-            };
-            // Whatever goes wrong from here on, nothing stays behind.
-            struct Guard<'a>(&'a Store, Token, bool);
-            impl Drop for Guard<'_> {
-                fn drop(&mut self) {
-                    if !self.2 {
-                        self.0.remove(&self.1)
-                    }
-                }
-            }
-            let mut guard = Guard(store, token, false);
-            let mut options = disk::OpenOptions::new();
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options
-                .create_new(true)
-                .write(true)
-                .open(store.path(&token))
-                .await?;
-            let mut got = 0;
-            while let Some(part) = timeout(IDLE, input.read_chunk(CHUNK, true)).await?? {
-                got += part.bytes.len() as u64;
-                ensure!(got <= size, "too long");
-                file.write_all(&part.bytes).await?;
-            }
-            file.flush().await?;
-            ensure!(got == size, "short");
-            if let Some(e) = store.files.lock().unwrap().get_mut(&token) {
-                e.state = State::Ready;
-                e.made = Instant::now();
-            }
-            events
-                .send([&[0, ARRIVED, slot][..], &token].concat())
-                .await?;
-            guard.2 = true;
+            accept(token, Some(slot), Input::Quic(input), events).await?;
             out.write_all(&[1]).await?;
             out.finish()?;
         }
         2 => {
-            let entry = get(&token).filter(|e| e.state == State::Ready);
-            let Some(e) = entry.filter(|e| e.made.elapsed() < e.life) else {
+            let Ok((mut file, size)) = open(&token).await else {
                 out.write_all(&[0]).await?;
                 out.finish()?;
                 return Ok(());
             };
-            let mut file = disk::File::open(store.path(&token)).await?;
-            out.write_all(&[&[1][..], &e.size.to_be_bytes()].concat())
+            out.write_all(&[&[1][..], &size.to_be_bytes()].concat())
                 .await?;
-            pour(&c, &mut file, &mut out, e.size, |_| true).await?;
+            pour(&c, &mut file, &mut out, size, |_| true).await?;
             let _ = timeout(IDLE, out.stopped()).await;
         }
         _ => bail!("kind"),

@@ -35,8 +35,11 @@ pub const BANNED: u8 = 6;
 pub const REPLACED: u8 = 7;
 pub const NO_ACCESS: u8 = 8;
 pub const BAD_NAME: u8 = 9;
+pub const LINK_OVER: u8 = 10;
+const LINK_ENDED: &str = "Der Einladungslink ist abgelaufen oder wurde widerrufen.";
+const NO_LINK: &str = "Für diesen Browser fehlt eine Einladung.";
 
-fn explain(code: u64) -> Option<&'static str> {
+pub(crate) fn explain(code: u64) -> Option<&'static str> {
     Some(match u8::try_from(code).ok()? {
         QUEUE_FULL => "Verbindung zu langsam. Bitte neu verbinden.",
         SERVER_FULL => "Der Server ist voll.",
@@ -45,6 +48,7 @@ fn explain(code: u64) -> Option<&'static str> {
         BANNED => "Deine Identität ist auf diesem Server gesperrt.",
         REPLACED => "Du bist jetzt in einem anderen Fenster verbunden.",
         NO_ACCESS => "Dein Zugang zu diesem Raum wurde entzogen.",
+        LINK_OVER => LINK_ENDED,
         BAD_NAME => "Dieser Anzeigename ist nicht erlaubt.",
         _ => return None,
     })
@@ -52,10 +56,12 @@ fn explain(code: u64) -> Option<&'static str> {
 /// Whether trying again may help. Someone who was removed stays out, and two
 /// windows must not take turns replacing each other.
 pub fn passing(reason: &str) -> bool {
-    let decided = [KICKED, BANNED, REPLACED, REFUSED, BAD_NAME, NO_ACCESS]
-        .iter()
-        .filter_map(|c| explain(*c as u64))
-        .any(|r| r == reason);
+    let decided = [
+        KICKED, BANNED, REPLACED, REFUSED, BAD_NAME, NO_ACCESS, LINK_OVER,
+    ]
+    .iter()
+    .filter_map(|c| explain(*c as u64))
+    .any(|r| r == reason);
     let settled = ["verschiedene Versionen", "Einladung", "Schlüssel"];
     !decided && !settled.iter().any(|s| reason.contains(s))
 }
@@ -80,10 +86,47 @@ pub struct Health {
 #[derive(Clone)]
 pub struct Media {
     tx: mpsc::Sender<(Bytes, i32)>,
-    conn: Connection,
-    inflight: Arc<AtomicUsize>,
+    wire: Wire,
+    pub(crate) inflight: Arc<AtomicUsize>,
+}
+/// How a member is connected.
+#[derive(Clone)]
+pub(crate) enum Wire {
+    Quic(Connection),
+    /// A browser: queues that its task empties.
+    Web {
+        voice: Sender,
+        end: mpsc::Sender<u8>,
+    },
+}
+impl Wire {
+    fn close(&self, code: u8, why: &[u8]) {
+        match self {
+            Wire::Quic(c) => c.close(code.into(), why),
+            Wire::Web { end, .. } => {
+                let _ = end.try_send(code);
+            }
+        }
+    }
+    fn voice(&self, data: Vec<u8>) {
+        match self {
+            Wire::Quic(c) => {
+                let _ = c.send_datagram(data.into());
+            }
+            Wire::Web { voice, .. } => {
+                let _ = voice.try_send(data);
+            }
+        }
+    }
 }
 impl Media {
+    pub(crate) fn new(tx: mpsc::Sender<(Bytes, i32)>, wire: Wire) -> Self {
+        Self {
+            tx,
+            wire,
+            inflight: Arc::default(),
+        }
+    }
     /// Whether the path can take another picture of about this size without
     /// delaying everything after it. Ask before encoding, not afterwards.
     pub fn ready(&self, len: usize) -> bool {
@@ -91,8 +134,12 @@ impl Media {
         if waiting == 0 {
             return true;
         }
-        let rtt = self.conn.rtt().as_secs_f32().max(0.002);
-        let window = self.conn.stats().path.cwnd as f32;
+        let Wire::Quic(conn) = &self.wire else {
+            // TCP hides the state of the path. What waits here tells enough.
+            return waiting + len < 400_000;
+        };
+        let rtt = conn.rtt().as_secs_f32().max(0.002);
+        let window = conn.stats().path.cwnd as f32;
         // What the path carries in one round trip plus a quarter of a second.
         ((waiting + len) as f32) < (window * (1. + 0.25 / rtt)).min(4_000_000.)
     }
@@ -113,20 +160,36 @@ impl Media {
         ok
     }
     pub fn health(&self) -> Health {
-        let path = self.conn.stats().path;
+        let Wire::Quic(conn) = &self.wire else {
+            return Health::default();
+        };
+        let path = conn.stats().path;
         Health {
-            rtt: self.conn.rtt(),
+            rtt: conn.rtt(),
             sent: path.sent_packets,
             lost: path.lost_packets,
         }
     }
 }
-struct Link {
+pub(crate) struct Link {
     control: Sender,
-    conn: Connection,
+    wire: Wire,
     media: Media,
 }
-type Links = Arc<Mutex<[Option<Link>; 65]>>;
+impl Link {
+    /// Takes a free place, if there is one.
+    pub(crate) fn enter(pool: &Links, control: Sender, wire: Wire, media: Media) -> Option<u8> {
+        let mut links = pool.lock().unwrap();
+        let id = (1..=64).find(|i| links[*i].is_none())?;
+        links[id] = Some(Link {
+            control,
+            wire,
+            media,
+        });
+        Some(id as u8)
+    }
+}
+pub(crate) type Links = Arc<Mutex<[Option<Link>; 65]>>;
 pub struct Network {
     links: Links,
     events: mpsc::Receiver<Vec<u8>>,
@@ -204,11 +267,11 @@ impl Network {
         if let Some(Some(link)) = self.links.lock().unwrap().get(id as usize) {
             if data[0] == 0 {
                 let code = data.get(1).copied().unwrap_or(1);
-                link.conn.close(code.into(), b"disconnected");
+                link.wire.close(code, b"disconnected");
             } else if data[0] == 2 {
-                let _ = link.conn.send_datagram(data.into());
+                link.wire.voice(data);
             } else if link.control.try_send(data).is_err() {
-                link.conn.close(QUEUE_FULL.into(), b"control queue full");
+                link.wire.close(QUEUE_FULL, b"control queue full");
             }
         }
     }
@@ -219,7 +282,9 @@ impl Network {
         size: u64,
         job: files::Job,
     ) -> Option<Arc<files::Transfer>> {
-        let conn = self.links.lock().unwrap()[1].as_ref()?.conn.clone();
+        let Wire::Quic(conn) = self.links.lock().unwrap()[1].as_ref()?.wire.clone() else {
+            return None;
+        };
         Some(files::start(&self.runtime, conn, token, size, job))
     }
     /// Channel for pictures to this connection.
@@ -228,21 +293,21 @@ impl Network {
         links.get(id as usize)?.as_ref().map(|l| l.media.clone())
     }
 }
-const LIMIT: usize = 8192;
+pub(crate) const LIMIT: usize = 8192;
 /// The list of rooms with everyone in them may be longer.
 const FROM_SERVER: usize = 4 * LIMIT;
 // A join announces up to 64 people at once, so the queue must hold more.
-const CONTROL_QUEUE: usize = 256;
+pub(crate) const CONTROL_QUEUE: usize = 256;
 // Handshakes in progress. Members already connected are not affected by them.
 const PENDING: usize = 64;
 const PENDING_PER_IP: usize = 16;
 /// Largest encoded picture. Only sharp full-screen key frames get near it.
 pub const MAX_FRAME: usize = 500_000;
 /// Pictures per connection that may arrive at the same time.
-const FRAMES: u32 = 48;
+pub(crate) const FRAMES: u32 = 48;
 /// Bytes of pictures a member may send per second, and in one burst.
-const MEDIA_RATE: f32 = 1_500_000.;
-const MEDIA_BURST: f32 = 2_000_000.;
+pub(crate) const MEDIA_RATE: f32 = 1_500_000.;
+pub(crate) const MEDIA_BURST: f32 = 2_000_000.;
 /// Changes with every incompatible message format.
 const PROTOCOL: &[u8] = b"wyrmchime/3";
 // No classical-only fallback. QUIC Initial protection is separate from application keys.
@@ -294,12 +359,12 @@ fn save(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 /// Counts unfinished handshakes per source address.
-struct Pending {
+pub(crate) struct Pending {
     counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip: IpAddr,
 }
 impl Pending {
-    fn enter(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+    pub(crate) fn enter(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
         let mut map = counts.lock().unwrap();
         if map.values().sum::<usize>() >= PENDING
             || map.get(&ip).is_some_and(|n| *n >= PENDING_PER_IP)
@@ -365,7 +430,11 @@ async fn run(
         let ep = Endpoint::server(cfg, addr.parse()?)?;
         identity::init(&file)?;
         files::init(&file)?;
-        eprintln!("Wyrmchime · UDP {}", ep.local_addr()?);
+        let here = ep.local_addr()?;
+        if std::env::var("WYRMCHIME_WEB").as_deref() != Ok("0") {
+            tokio::spawn(crate::gate::serve(here, events.clone(), pool.clone()));
+        }
+        eprintln!("Wyrmchime · UDP {here}");
         let counts = Arc::new(Mutex::new(HashMap::new()));
         while let Some(incoming) = ep.accept().await {
             // Spoofed source addresses never get as far as a TLS handshake.
@@ -494,24 +563,13 @@ async fn session(
     };
     drop(pending);
     let (media, mut frames) = mpsc::channel::<(Bytes, i32)>(FRAMES as usize);
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let wire = Wire::Quic(c.clone());
+    let media = Media::new(media, wire.clone());
+    let inflight = media.inflight.clone();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
-    let id = {
-        let mut links = pool.lock().unwrap();
-        let Some(id) = (1..=64).find(|i| links[*i].is_none()) else {
-            c.close(SERVER_FULL.into(), b"full");
-            bail!("full");
-        };
-        links[id] = Some(Link {
-            control: tx,
-            conn: c.clone(),
-            media: Media {
-                tx: media,
-                conn: c.clone(),
-                inflight: inflight.clone(),
-            },
-        });
-        id as u8
+    let Some(id) = Link::enter(&pool, tx, wire, media) else {
+        c.close(SERVER_FULL.into(), b"full");
+        bail!("full");
     };
 
     let mut ready = vec![id, 1];
@@ -650,14 +708,14 @@ async fn session(
     }
     Ok(())
 }
-struct Budget {
+pub(crate) struct Budget {
     tokens: f32,
     burst: f32,
     rate: f32,
     last: Instant,
 }
 impl Budget {
-    fn new(burst: f32, rate: f32) -> Self {
+    pub(crate) fn new(burst: f32, rate: f32) -> Self {
         Self {
             tokens: burst,
             burst,
@@ -665,7 +723,7 @@ impl Budget {
             last: Instant::now(),
         }
     }
-    fn take(&mut self, cost: f32) -> bool {
+    pub(crate) fn take(&mut self, cost: f32) -> bool {
         let now = Instant::now();
         let gained = now.duration_since(self.last).as_secs_f32() * self.rate;
         self.tokens = (self.tokens + gained).min(self.burst);

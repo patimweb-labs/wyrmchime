@@ -6,3 +6,9 @@
 !Cargo.toml
 !Cargo.lock
 !build.rs
+!src/gate/*
+!assets/
+!assets/lang.tsv
+!assets/Inter-Regular.ttf
+!assets/Inter-SemiBold.ttf
+!assets/lucide.ttf

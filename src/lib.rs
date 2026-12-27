@@ -1,5 +1,6 @@
 #[cfg(feature = "desktop")]
 pub mod audio;
+mod gate;
 #[cfg(feature = "desktop")]
 pub mod keys;
 pub mod net;

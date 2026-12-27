@@ -195,6 +195,9 @@ pub struct View {
     pub downloads: BTreeMap<Token, Arc<Transfer>>,
     /// Pictures for the chat, loaded into memory.
     pub previews: BTreeMap<Token, Arc<Transfer>>,
+    /// Invitation links, for admins, and the one just made.
+    pub links: Vec<wyrmchime::net::identity::Invite>,
+    pub link: String,
     /// The server can search GIFs.
     pub giphy: bool,
     /// Result of the last search.
@@ -990,6 +993,21 @@ impl Call {
                 }
             }
             29 => self.v.gifs = serde_json::from_slice(d).ok(),
+            33 => {
+                let link = text(d);
+                self.v.link = if link.contains("://") {
+                    link
+                } else {
+                    let host = self.profile.server.rsplit_once(':');
+                    let host = host.map_or(self.profile.server.as_str(), |h| h.0);
+                    format!("https://{host}/#{link}")
+                };
+            }
+            34 => {
+                if let Ok(all) = serde_json::from_slice(d) {
+                    self.v.links = all
+                }
+            }
             32 => {
                 if let Ok(all) = serde_json::from_slice(d) {
                     self.v.history(all)

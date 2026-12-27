@@ -121,6 +121,9 @@ struct App {
     art: TextureHandle,
     pointers: theme::Pointers,
     updater: Updater,
+    /// Name and life of the next invitation link.
+    guest: String,
+    days: usize,
     /// The session tells about new messages.
     telling: bool,
     /// When to look for a new version again.
@@ -187,6 +190,8 @@ impl App {
             art,
             pointers: Default::default(),
             updater: Default::default(),
+            guest: String::new(),
+            days: 1,
             telling: false,
             search_at: Instant::now(),
             later: String::new(),

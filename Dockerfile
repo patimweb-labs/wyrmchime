@@ -12,6 +12,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
  && cargo build --release --no-default-features --features transcript --locked \
  && rm -rf src
 COPY src src
+COPY assets/lang.tsv assets/Inter-Regular.ttf assets/Inter-SemiBold.ttf assets/lucide.ttf assets/
 RUN touch src/main.rs src/lib.rs \
  && cargo build --release --no-default-features --features transcript --locked
 
@@ -22,5 +23,5 @@ RUN apt-get update \
 COPY --from=build /app/target/release/wyrmchime /usr/local/bin/wyrmchime
 RUN mkdir /data && chown 10001:10001 /data && chmod 700 /data
 USER 10001:10001
-EXPOSE 7443/udp
+EXPOSE 7443/udp 7443/tcp
 ENTRYPOINT ["/usr/local/bin/wyrmchime","server","0.0.0.0:7443","/data/einladung.wc"]

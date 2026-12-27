@@ -17,6 +17,10 @@ ring="0.17"
 rusqlite={version="0.44",features=["bundled"]}
 hex="0.4"
 ureq="3"
+axum={version="0.8",default-features=false,features=["http1","tokio","ws"]}
+tokio-util={version="0.7",features=["io"]}
+futures-util={version="0.3",default-features=false}
+base64="0.22"
 serde={version="1",features=["derive"]}
 serde_json="1"
 # egui draws colour emoji only with this.
@@ -47,6 +51,9 @@ sdl2={version="0.38",optional=true}
 xcap={version="0.9",optional=true}
 nokhwa={version="0.10",default-features=false,features=["input-native"],optional=true}
 sdl2={version="0.38",optional=true,features=["bundled","static-link"]}
+
+[dev-dependencies]
+tungstenite="0.29"
 
 [features]
 default=["desktop","transcript"]

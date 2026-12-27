@@ -1,4 +1,6 @@
-use crate::net::{files, identity, Network, BAD_NAME, BANNED, KICKED, NO_ACCESS, REPLACED};
+use crate::net::{
+    files, identity, Network, BAD_NAME, BANNED, KICKED, LINK_OVER, NO_ACCESS, REPLACED,
+};
 use crate::web::{self, Found, Task, Web};
 use anyhow::{bail, Result};
 use bytes::Bytes;
@@ -112,6 +114,7 @@ struct Peer {
     controls: u16,
     voices: u16,
     last_claim: Option<Instant>,
+    last_link: Option<Instant>,
     /// Last link preview, search and effect of this person.
     last_page: Option<Instant>,
     last_search: Option<Instant>,
@@ -146,7 +149,9 @@ const REMEMBERED: usize = 400;
 const HISTORY: usize = 100;
 const HISTORY_SIZE: usize = 30_000;
 const DAY: i64 = 24 * 3600;
-fn now() -> i64 {
+/// Longest life of an invitation link in hours.
+pub const LINK_HOURS: u16 = 24 * 90;
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.as_secs() as i64)
@@ -178,6 +183,8 @@ struct Hub {
     /// Days that room messages are kept, 0 for not at all.
     keep: i64,
     expired: Instant,
+    /// When links were last checked.
+    checked: Instant,
     rooms: BTreeMap<u8, Room>,
     peers: [Peer; 65],
     net: Network,
@@ -255,6 +262,7 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
         number: now() as u32,
         keep,
         expired: Instant::now(),
+        checked: Instant::now(),
         rooms,
         net,
         writing: HashSet::new(),
@@ -764,7 +772,33 @@ impl Hub {
         self.send(id, vec![22, self.transcript_state(r)]);
         self.send(id, vec![30, self.web.giphy() as u8]);
     }
+    /// Guests whose link ended or was revoked have to go.
+    fn check_links(&mut self) {
+        self.checked = Instant::now();
+        let t = now();
+        for j in 1..65 {
+            let p = &self.peers[j].person;
+            if p.uid != 0 && p.rank() == 0 && identity::lapsed(p.uid, t) {
+                self.disconnect(j, LINK_OVER)
+            }
+        }
+    }
+    fn show_links(&self, id: usize) {
+        let mut all = identity::links(now()).unwrap_or_default();
+        // Has to fit into one message.
+        let list = loop {
+            let list = serde_json::to_vec(&all).unwrap_or_default();
+            if list.len() < HISTORY_SIZE {
+                break list;
+            }
+            all.pop();
+        };
+        self.send(id, [&[34][..], &list].concat())
+    }
     fn handle(&mut self, id: usize, kind: u8, d: &[u8]) {
+        if self.checked.elapsed() >= Duration::from_secs(30) {
+            self.check_links()
+        }
         if self.reset.elapsed() >= Duration::from_secs(1) {
             self.reset = Instant::now();
             for p in &mut self.peers {
@@ -1198,6 +1232,40 @@ impl Hub {
                 } else {
                     self.notice(id, "Code ungültig oder bereits vergeben.")
                 }
+            }
+            // Invitation links: make one, list them, take one back.
+            33 if d.len() >= 2 && acl & 7 >= 3 => {
+                let hours = u16::from_be_bytes([d[0], d[1]]);
+                let label = valid(&d[2..], 60).unwrap_or("").trim();
+                if !(1..=LINK_HOURS).contains(&hours) || soon(&mut p.last_link, 500) {
+                    self.notice(id, "Bitte kurz warten.");
+                    return;
+                }
+                let (uid, t) = (p.person.uid, now());
+                match identity::link_make(uid, label, t, t + hours as i64 * 3600) {
+                    Ok(link) => {
+                        // Without an address the app takes that of the server.
+                        let page = std::env::var("WYRMCHIME_WEB").unwrap_or_default();
+                        let page = page.trim_end_matches('/');
+                        let full = match page.starts_with("http") {
+                            true => format!("{page}/#{link}"),
+                            false => link,
+                        };
+                        self.send(id, [&[33][..], full.as_bytes()].concat())
+                    }
+                    Err(_) => self.notice(id, "Datenbankfehler."),
+                }
+                self.show_links(id)
+            }
+            34 if acl & 7 >= 3 => self.show_links(id),
+            35 if d.len() == 8 && acl & 7 >= 3 => {
+                let link = i64::from_be_bytes(d.try_into().unwrap());
+                if !identity::link_revoke(link).unwrap_or(false) {
+                    self.notice(id, "Datenbankfehler.");
+                    return;
+                }
+                self.check_links();
+                self.show_links(id)
             }
             7 => {
                 if let Some(cmd) = valid(d, 80) {

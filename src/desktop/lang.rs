@@ -118,6 +118,7 @@ mod tests {
             include_str!("../server.rs"),
             include_str!("../update.rs"),
             include_str!("../net/mod.rs"),
+            include_str!("../gate/mod.rs"),
             include_str!("../screen.rs"),
             include_str!("../video/camera.rs"),
             include_str!("../video/scenes.rs"),
@@ -145,6 +146,33 @@ mod tests {
                 }
             }
         }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+    /// The page in the browser uses the same table.
+    #[test]
+    fn the_web_page_is_translated_too() {
+        let src = include_str!("../gate/app.js");
+        let (mut missing, mut found) = (vec![], 0);
+        for (at, _) in src.match_indices("t(") {
+            if src[..at].ends_with(|c: char| c.is_alphanumeric() || c == '.') {
+                continue;
+            }
+            let mut depth = 0;
+            let end = src[at..].find(|c| {
+                depth += (c == '(') as i32 - (c == ')') as i32;
+                c == ')' && depth == 0
+            });
+            let call = &src[at..at + end.unwrap()];
+            for text in call.split('\'').skip(1).step_by(2) {
+                if text.starts_with(|c: char| c.is_uppercase()) && text != "NotAllowedError" {
+                    found += 1;
+                    if !table().contains_key(text) {
+                        missing.push(text)
+                    }
+                }
+            }
+        }
+        assert!(found > 60, "{found}");
         assert!(missing.is_empty(), "{missing:#?}");
     }
     const IGNORED: &[&str] = &[

@@ -13,6 +13,7 @@ services:
       WYRMCHIME_SPIELRANG: "${WYRMCHIME_SPIELRANG:-0}"
       WYRMCHIME_RATSRANG: "${WYRMCHIME_RATSRANG:-0}"
       WYRMCHIME_MITSCHRIFT: "${WYRMCHIME_MITSCHRIFT:-0}"
+      WYRMCHIME_WEB: "${WYRMCHIME_WEB:-}"
       WYRMCHIME_VERLAUF: "${WYRMCHIME_VERLAUF:-30}"
       WYRMCHIME_VORSCHAU: "${WYRMCHIME_VORSCHAU:-1}"
       WYRMCHIME_DATEI_MB: "${WYRMCHIME_DATEI_MB:-100}"
@@ -20,6 +21,8 @@ services:
       GIPHY_API_KEY: "${GIPHY_API_KEY:-}"
     ports:
       - "${WYRMCHIME_PORT:-7443}:7443/udp"
+      # Web-Client. Davor gehört ein Proxy mit HTTPS.
+      - "${WYRMCHIME_PORT:-7443}:7443/tcp"
     volumes:
       # Einladung, Schlüssel, Datenbank, Dateien und Sprachmodell.
       # Der Ordner muss dem Benutzer 10001 gehören.

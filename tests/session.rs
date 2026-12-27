@@ -711,3 +711,134 @@ fn a_room_remembers_what_was_written() {
     drop((a, s));
     let _ = std::fs::remove_dir_all(path);
 }
+type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+/// Logs in like the page does. The error is the reason the server gave.
+fn browse(addr: &str, key: &ring::signature::Ed25519KeyPair, link: &str) -> Result<Socket, String> {
+    use ring::signature::KeyPair;
+    use tungstenite::{client::IntoClientRequest, Message};
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    let origin = format!("http://{addr}").parse().unwrap();
+    request.headers_mut().insert("origin", origin);
+    let (mut ws, _) = tungstenite::connect(request).unwrap();
+    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+    let nonce = ws.read().unwrap().into_data();
+    let sign = key.sign(&[b"Wyrmchime-Web-v1", &nonce[..]].concat());
+    let proof = [key.public_key().as_ref(), sign.as_ref(), link.as_bytes()].concat();
+    ws.send(Message::Binary(proof.into())).unwrap();
+    loop {
+        match ws.read().unwrap() {
+            Message::Binary(m) => break assert_eq!(m[0], 1),
+            Message::Close(Some(c)) => return Err(c.reason.to_string()),
+            _ => continue,
+        }
+    }
+    ws.send(Message::Binary(b"\x03\x01Webbi".to_vec().into()))
+        .unwrap();
+    Ok(ws)
+}
+fn web_get(ws: &mut Socket, kind: u8, s: &str) -> Vec<u8> {
+    loop {
+        match ws.read().expect("web") {
+            tungstenite::Message::Binary(m)
+                if m[0] == kind && String::from_utf8_lossy(&m[1..]).contains(s) =>
+            {
+                return m[1..].to_vec()
+            }
+            tungstenite::Message::Close(c) => panic!("closed awaiting {kind}: {c:?}"),
+            _ => (),
+        }
+    }
+}
+#[test]
+fn browsers_come_in_with_a_link_and_leave_with_it() {
+    let (s, path) = temporary("web");
+    let key = |n: u8| ring::signature::Ed25519KeyPair::from_seed_unchecked(&[n; 32]).unwrap();
+    let web = s.addr.clone();
+    let mut a = s.connect("a");
+    let owner = a.get(3, "Mira")[0];
+    a.send(33, b"\x00\x18Emil");
+    a.absent(33);
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    a.send(33, b"\x00\x18Emil");
+    let link = String::from_utf8(a.get(33, "")).unwrap();
+    assert!(link.len() >= 24);
+    let id = |a: &mut Peer| -> i64 {
+        let all: serde_json::Value = serde_json::from_slice(&a.get(34, "Emil")).unwrap();
+        assert!(!all.to_string().contains(&link));
+        all[0]["id"].as_i64().unwrap()
+    };
+    let first = id(&mut a);
+    assert!(browse(&web, &key(1), "").unwrap_err().contains("fehlt"));
+    assert!(browse(&web, &key(1), "falsch")
+        .unwrap_err()
+        .contains("abgelaufen"));
+    let mut w = browse(&web, &key(1), &link).unwrap();
+    let slot = a.get(3, "Webbi")[0];
+    let say = |w: &mut Socket, m: &[u8]| {
+        w.send(tungstenite::Message::Binary(m.to_vec().into()))
+            .unwrap()
+    };
+    // Chat, voice and pictures go both ways.
+    say(&mut w, b"\x04vom Browser");
+    a.get(4, "vom Browser");
+    a.send(4, b"von der App");
+    web_get(&mut w, 4, "von der App");
+    say(&mut w, &[2, 1, 0, 1, 9, 9]);
+    assert_eq!(a.get(2, "")[..5], [slot, 1, 0, 1, 9]);
+    a.send(2, &[1, 0, 1, 7, 7]);
+    assert_eq!(web_get(&mut w, 2, "")[..5], [owner, 1, 0, 1, 7]);
+    a.send(11, &[1]);
+    while web_get(&mut w, 11, "")[0] != owner {}
+    say(&mut w, &[14, 1]);
+    while a.get(11, "") != [owner, 1] {}
+    a.picture(1, 0, true, 7, &[34; 20000]);
+    assert_eq!(web_get(&mut w, 12, "")[..6], [owner, 1, 0, 1, 0, 7]);
+    // Files, with the same rules.
+    say(
+        &mut w,
+        &[&[24, 5, 0][..], &3u64.to_be_bytes(), b"a.txt"].concat(),
+    );
+    let token = web_get(&mut w, 24, "")[1..].to_vec();
+    let url = format!("http://{web}/datei/{}", hex::encode(&token));
+    let origin = format!("http://{web}");
+    assert!(ureq::put(&url).send(&b"abc"[..]).is_err());
+    assert!(ureq::get(&url).call().is_err());
+    ureq::put(&url)
+        .header("origin", &origin)
+        .send(&b"abc"[..])
+        .unwrap();
+    a.get(25, "a.txt");
+    let mut got = ureq::get(&url).call().unwrap();
+    assert_eq!(got.headers()["content-disposition"], "attachment");
+    assert_eq!(got.body_mut().read_to_vec().unwrap(), b"abc");
+    // The page itself, without anything from elsewhere.
+    let page = ureq::get(&origin).call().unwrap();
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("default-src 'none'"));
+    // Known browsers may return without the link, until it is revoked.
+    drop(w);
+    a.get(5, "");
+    let mut w = browse(&web, &key(1), "").unwrap();
+    a.get(3, "Webbi");
+    let mut member = browse(&web, &key(2), &link).unwrap();
+    let new = a.get(3, "Webbi");
+    let who: serde_json::Value = serde_json::from_slice(&new[2..]).unwrap();
+    a.command(&format!("mitglied {}", who["uid"]), "Mitglied");
+    a.send(35, &first.to_be_bytes());
+    let over = loop {
+        match w.read().unwrap() {
+            tungstenite::Message::Close(Some(c)) => break c.reason.to_string(),
+            _ => continue,
+        }
+    };
+    assert!(over.contains("widerrufen"), "{over}");
+    assert!(browse(&web, &key(1), &link).is_err());
+    assert!(browse(&web, &key(3), &link).is_err());
+    a.send(4, b"noch da?");
+    web_get(&mut member, 4, "noch da?");
+    drop((a, member, s));
+    let _ = std::fs::remove_dir_all(path);
+}
