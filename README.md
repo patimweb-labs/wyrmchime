@@ -17,9 +17,9 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Dort lassen sich für jedes Design auch eigene Mauszeiger als PNG oder CUR auswählen.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
-## 0.3.2-rc.1
+## 0.4.0
 
-Dieser lokale Testkandidat enthält Serverprofile und einen Mikrofonassistenten. Der [Abnahmebericht](docs/ABNAHME.md) nennt die geprüften Plattformen und die noch offenen Tests.
+Neu sind Serverprofile, ein Mikrofonassistent und ein Web-Client, der fast alles kann, was die App kann. Der [Abnahmebericht](docs/ABNAHME.md) nennt die geprüften Plattformen und die noch offenen Tests.
 
 - Beim Wechsel zwischen privater Nachricht und Raumchat wird der aktuelle Entwurf verworfen. Bricht nur die Verbindung ab, bleibt ein Entwurf für den Raum stehen. Laufende und wartende Uploads des Desktopclients werden beim Raumwechsel abgebrochen. Die zusätzliche Prüfung von Raum und Empfänger auf dem Server setzt aktualisierte Clients und einen aktualisierten Server voraus. Ältere Clients können weiterhin beitreten.
 - Eine Nachricht, die der Server vor einem Verbindungsabbruch nicht bestätigt hat, erscheint als **Nicht angekommen** und lässt sich erneut senden oder verwerfen. Von selbst wird nichts wiederholt. Der Web-Client bemerkt einen stummen Server jetzt nach etwa 15 Sekunden.

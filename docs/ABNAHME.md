@@ -1,6 +1,6 @@
-# Abnahme von Wyrmchime 0.3.2-rc.1
+# Abnahme von Wyrmchime 0.4.0
 
-**Stand für den Testbetrieb unter Linux.** Die Freigabe für alle Plattformen ist noch offen. Ausgangspunkt war `e5eb165` mit den bereits lokal geänderten Profilen und dem Mikrofonassistenten. Das Paket ist lokal gebaut. Es wurde kein Tag veröffentlicht und kein Produktivserver aktualisiert.
+**Von Hand geprüft wurde nur unter Linux.** Die Pakete für Windows und macOS baut und testet GitHub Actions automatisch, bedient hat sie noch niemand. Ausgangspunkt war `e5eb165` mit den bereits lokal geänderten Profilen und dem Mikrofonassistenten. Danach kamen die Anzeige verlorener Nachrichten und der erweiterte Web-Client hinzu.
 
 ## Ergebnisse
 
