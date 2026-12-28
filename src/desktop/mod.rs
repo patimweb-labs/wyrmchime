@@ -115,6 +115,8 @@ enum Picked {
     Backgrounds(Option<String>),
     Saved(Option<String>),
     Sounds(Option<String>),
+    /// False when the file was no pointer.
+    Pointer(bool),
     Files(Vec<PathBuf>, u8),
     Target(session::Shared, Option<PathBuf>),
 }
@@ -920,6 +922,10 @@ impl eframe::App for App {
                             if let Some(e) = e {
                                 self.say(server_text(&e))
                             }
+                        }
+                        Picked::Pointer(true) => self.pointers = Default::default(),
+                        Picked::Pointer(false) => {
+                            self.say(t("Dieses Bild passt nicht als Zeiger.").to_owned())
                         }
                         Picked::Saved(Some(e)) => self.say(tf("Nicht gespeichert: {}", &[&e])),
                         Picked::Saved(None) | Picked::Target(_, None) => (),

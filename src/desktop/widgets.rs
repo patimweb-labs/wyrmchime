@@ -662,3 +662,35 @@ pub fn theme_card(ui: &mut Ui, of: &theme::Theme, width: f32) -> bool {
     }
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
+
+#[cfg(test)]
+mod tests {
+    /// A font without its left margins draws every symbol off centre.
+    #[test]
+    fn symbols_keep_their_margins() {
+        let f = include_bytes!("../../assets/lucide.ttf");
+        let word = |at: usize| u16::from_be_bytes([f[at], f[at + 1]]) as usize;
+        let long = |at: usize| (word(at) << 16) | word(at + 2);
+        let table = |tag: &[u8]| {
+            let mut all = (0..word(4)).map(|i| 12 + 16 * i);
+            long(all.find(|&at| &f[at..at + 4] == tag).unwrap() + 8)
+        };
+        let (head, hhea, hmtx) = (table(b"head"), table(b"hhea"), table(b"hmtx"));
+        let (loca, glyf) = (table(b"loca"), table(b"glyf"));
+        let (glyphs, wide) = (word(table(b"maxp") + 4), word(hhea + 34));
+        let start = |g: usize| match word(head + 50) {
+            0 => 2 * word(loca + 2 * g),
+            _ => long(loca + 4 * g),
+        };
+        let mut seen = 0;
+        for g in (0..glyphs).filter(|&g| start(g) != start(g + 1)) {
+            let margin = match g < wide {
+                true => word(hmtx + 4 * g + 2),
+                false => word(hmtx + 4 * wide + 2 * (g - wide)),
+            };
+            assert_eq!(margin, word(glyf + start(g) + 2), "glyph {g}");
+            seen += 1;
+        }
+        assert!(seen > 60);
+    }
+}

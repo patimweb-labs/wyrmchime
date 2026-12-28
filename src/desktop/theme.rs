@@ -529,6 +529,40 @@ pub fn own_pointers() -> std::path::PathBuf {
     };
     wyrmchime::profile_dir().join("mauszeiger").join(id)
 }
+const FILES: [&str; 4] = ["zeiger.cur", "zeiger.png", "hand.cur", "hand.png"];
+pub fn has_own_pointers() -> bool {
+    let dir = own_pointers();
+    FILES.iter().any(|f| dir.join(f).exists())
+}
+pub fn drop_pointers() {
+    let dir = own_pointers();
+    for f in FILES {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+}
+/// Copies a pointer into the folder. False when it cannot be used.
+pub fn keep_pointer(dir: &std::path::Path, name: &str, from: &std::path::Path) -> bool {
+    let small = std::fs::metadata(from).is_ok_and(|m| m.len() < 4 << 20);
+    let Some(bytes) = small.then(|| std::fs::read(from).ok()).flatten() else {
+        return false;
+    };
+    if read_pointer(&bytes, 32).is_none() {
+        return false;
+    }
+    let (end, other) = if bytes.starts_with(&[0, 0, 2, 0]) {
+        ("cur", "png")
+    } else {
+        ("png", "cur")
+    };
+    let to = dir.join(name);
+    let done = std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(to.with_extension(end), bytes))
+        .is_ok();
+    if done {
+        let _ = std::fs::remove_file(to.with_extension(other));
+    }
+    done
+}
 fn own_pointer(dir: &std::path::Path, name: &str, size: u32) -> Option<CustomCursorImage> {
     ["cur", "png"].iter().find_map(|end| {
         let path = dir.join(name).with_extension(end);
@@ -585,7 +619,11 @@ fn read_pointer(bytes: &[u8], size: u32) -> Option<CustomCursorImage> {
         seen.min_by_key(|(x, y, _)| x * x + y * y)
             .map(|(x, y, _)| (x, y))
     })?;
-    let scale = size as f32 / w.max(h) as f32;
+    // Small pictures blur when they change a little. Then they stay as they are.
+    let scale = match size as f32 / w.max(h) as f32 {
+        s if (0.85..1.3).contains(&s) => 1.,
+        s => s,
+    };
     let to = |v: u32| ((v as f32 * scale).round() as u32).max(1);
     let (nw, nh) = (to(w), to(h));
     if (nw, nh) != (w, h) {
@@ -612,40 +650,10 @@ fn parts(kind: Kind, hot: bool) -> Vec<Part> {
     ];
     match kind {
         Kind::Wyrm => vec![(arrow, Color32::WHITE)],
-        // A blocky arrow as on an old terminal.
+        // A plain wedge in the colour of the tube.
         Kind::Vault => {
-            let steps = vec![
-                (3., 2.),
-                (6., 2.),
-                (6., 5.),
-                (9., 5.),
-                (9., 8.),
-                (12., 8.),
-                (12., 11.),
-                (15., 11.),
-                (15., 14.),
-                (18., 14.),
-                (18., 17.),
-                (21., 17.),
-                (21., 20.),
-                (15., 20.),
-                (15., 23.),
-                (18., 23.),
-                (18., 29.),
-                (12., 29.),
-                (12., 23.),
-                (9., 23.),
-                (9., 20.),
-                (6., 20.),
-                (6., 23.),
-                (3., 23.),
-            ];
-            let inner = vec![(6., 8.), (15., 17.), (6., 17.)];
-            if hot {
-                vec![(steps, c(0xc8ffd8))]
-            } else {
-                vec![(steps, c(0x3dff88)), (inner, c(0x0a3a1e))]
-            }
+            let color = if hot { c(0xc8ffd8) } else { c(0x3dff88) };
+            vec![(vec![(2., 2.), (28., 14.5), (14.5, 28.)], color)]
         }
         // A blade, light on one side, with a stone in the hilt.
         Kind::Pact => {
@@ -880,6 +888,22 @@ mod tests {
         cur.extend(&png);
         let p = read_pointer(&cur, 32).unwrap();
         assert_eq!((p.size, p.hotspot), ([32, 32], [14, 18]));
+        // Almost the right size: not touched.
+        assert_eq!(read_pointer(&png, 18).unwrap().size, [16, 16]);
+        // Chosen in the settings: the new file replaces the old one.
+        let dir = std::env::temp_dir().join(format!("wyrmchime-zeiger-{}", std::process::id()));
+        let (own, file) = (dir.join("own"), dir.join("file"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (bytes, end, gone) in [(&png, "png", "cur"), (&cur, "cur", "png")] {
+            std::fs::write(&file, bytes).unwrap();
+            assert!(keep_pointer(&own, "hand", &file));
+            assert!(own.join("hand").with_extension(end).exists());
+            assert!(!own.join("hand").with_extension(gone).exists());
+        }
+        std::fs::write(&file, b"no picture").unwrap();
+        assert!(!keep_pointer(&own, "hand", &file));
+        assert!(own_pointer(&own, "hand", 32).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
         for broken in [&cur[..5], &cur[..30], &png[..20], b"", b"\0\0\x02\0"] {
             assert!(read_pointer(broken, 32).is_none());
         }

@@ -759,7 +759,8 @@ impl App {
         let at = pos2(rect.left() + radius + 5., mid);
         avatar(paint, at, radius, &p.name, p.uid, live);
         // Status symbols from the right, so the name gets what is left.
-        let mut x = rect.right() - 14.;
+        // Ends where the numbers of the rooms end.
+        let mut x = rect.right() - 19.;
         let gone = p.state & 4 != 0;
         for (show, icon, color) in [
             (
@@ -1066,7 +1067,8 @@ impl App {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(250.);
-                ui.horizontal(|ui| {
+                let row = vec2(ui.available_width(), 38.);
+                ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                     ui.label(t("Anzahl"));
                     ui.add(DragValue::new(&mut self.dice.0).range(1..=20));
                     ui.add_space(10.);
@@ -1076,6 +1078,8 @@ impl App {
                 ui.add_space(4.);
                 let mut rolled = false;
                 for row in [&[4, 6, 8, 10][..], &[12, 20, 100]] {
+                    let gaps = 8. * (row.len() - 1) as f32;
+                    let w = (ui.available_width() - gaps) / row.len() as f32;
                     ui.horizontal(|ui| {
                         for sides in row {
                             let label = format!("W{sides}");
@@ -1084,7 +1088,7 @@ impl App {
                             } else {
                                 Tone::Plain
                             };
-                            if !ui.add(btn("", &label, tone)).clicked() {
+                            if !ui.add(btn("", &label, tone).width(w)).clicked() {
                                 continue;
                             }
                             let (n, bonus) = self.dice;
@@ -1448,6 +1452,7 @@ impl App {
             _ => {
                 hint(ui, "Design");
                 self.themes(ui);
+                ui.add_space(6.);
                 hint(ui, "Mauszeiger");
                 let now = self.profile.plain_pointer as usize;
                 if let Some(i) = segments(ui, &["Vom Design", "Vom System"], Some(now)) {
@@ -1457,15 +1462,9 @@ impl App {
                     self.save();
                 }
                 if !self.profile.plain_pointer {
-                    let folder = theme::own_pointers();
-                    hint(
-                        ui,
-                        &tf(
-                            "Eigene Zeiger: zeiger.png und hand.png (oder .cur) in {}",
-                            &[&folder.display().to_string()],
-                        ),
-                    );
+                    self.own_pointers(ui)
                 }
+                ui.add_space(6.);
                 hint(ui, "Sprache");
                 let w = ui.available_width();
                 self.language(ui, w);
@@ -1527,6 +1526,39 @@ impl App {
         if let Some(on) = record {
             self.record_key(on)
         }
+    }
+    /// Pointers from files, for the theme in use.
+    fn own_pointers(&mut self, ui: &mut Ui) {
+        hint(
+            ui,
+            "Eigene Bilder als PNG oder CUR, zum Beispiel die aus dem Spiel.",
+        );
+        let own = theme::has_own_pointers();
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8. - if own { 48. } else { 0. }) / 2.;
+            for (label, name) in [
+                ("Normaler Zeiger", "zeiger"),
+                ("Zeiger über Knöpfen", "hand"),
+            ] {
+                let b = btn("", label, Tone::Plain).width(w);
+                if !ui.add_enabled(self.picker.is_none(), b).clicked() {
+                    continue;
+                }
+                let (title, folder) = (t(label), theme::own_pointers());
+                self.picker = Some(pick(ui.ctx().clone(), move || {
+                    let file = rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter(title, &["png", "cur"])
+                        .pick_file();
+                    Picked::Pointer(file.is_none_or(|f| theme::keep_pointer(&folder, name, &f)))
+                }));
+            }
+            let back = icon_btn(icons::TRASH_2, "Eigene Zeiger entfernen", Tone::Ghost);
+            if own && ui.add(back).clicked() {
+                theme::drop_pointers();
+                self.pointers = Default::default();
+            }
+        });
     }
     fn filter_panel(&mut self, ui: &mut Ui) {
         let s: &mut Settings = &mut self.profile.settings;
@@ -1764,13 +1796,11 @@ impl App {
         );
         ui.add_space(4.);
         let w = ui.available_width();
-        ui.add(
-            TextEdit::singleline(&mut self.guest)
-                .hint_text(t("Für wen? (freiwillig)"))
-                .char_limit(30)
-                .margin(Margin::symmetric(10, 9))
-                .desired_width(w),
-        );
+        let wanted = "Für wen? (freiwillig)";
+        field(ui, "guest", icons::USER, &mut self.guest, wanted, w, false);
+        if let Some((end, _)) = self.guest.char_indices().nth(30) {
+            self.guest.truncate(end)
+        }
         if let Some(i) = segments(ui, &["1 Tag", "7 Tage", "30 Tage"], Some(self.days)) {
             self.days = i
         }

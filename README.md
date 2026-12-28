@@ -14,7 +14,7 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Chat:** Raum- und Direktnachrichten, Dateien, Bilder, GIFs, Videos (MP4 mit H.264), Vorschau für Links, Emojis, Reaktionen und Effekte.
 - **Mitschrift mit Namen:** Das Sprachmodell läuft auf dem Server. Jede Stimme kommt einzeln an, deshalb steht der richtige Name an jeder Zeile. Mitgeschrieben wird nur, wer zustimmt. Starten dürfen sie Admins und Personen mit dem Recht „Mitschrift erlauben“, und es läuft immer nur eine auf dem Server.
 - **Sprachen:** Deutsch, Englisch, Französisch, Spanisch, Italienisch, Portugiesisch, Niederländisch, Polnisch, Tschechisch, Rumänisch, Schwedisch und Ukrainisch.
-- **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Eigene Mauszeiger liegen als `zeiger.png` und `hand.png` (oder `.cur`) in `~/.wyrmchime/mauszeiger/` im Ordner `wyrmchime`, `realm`, `vault` oder `pact`.
+- **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Dort lassen sich für jedes Design auch eigene Mauszeiger als PNG oder CUR auswählen.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
 ## Bauen
