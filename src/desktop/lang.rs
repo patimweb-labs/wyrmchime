@@ -108,6 +108,7 @@ mod tests {
     fn no_text_is_forgotten() {
         let sources = [
             include_str!("mod.rs"),
+            include_str!("life.rs"),
             include_str!("profiles.rs"),
             include_str!("unsent.rs"),
             include_str!("attach.rs"),

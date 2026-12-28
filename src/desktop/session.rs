@@ -51,6 +51,10 @@ pub struct Profile {
     pub notify: bool,
     /// Always the pointer of the system.
     pub plain_pointer: bool,
+    /// Closing the window leaves the app running.
+    pub tray: bool,
+    /// It was said once where the app has gone.
+    pub tray_known: bool,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -70,6 +74,8 @@ impl Default for Profile {
             overlay: 0,
             notify: true,
             plain_pointer: false,
+            tray: true,
+            tray_known: false,
         }
     }
 }
@@ -1473,7 +1479,7 @@ impl Call {
         }
     }
 }
-fn notify(title: String, text: String) {
+pub(super) fn notify(title: String, text: String) {
     // Linux desktops read this as HTML.
     let text = if cfg!(target_os = "linux") {
         text.replace('&', "&amp;")

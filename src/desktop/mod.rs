@@ -2,10 +2,12 @@
 mod attach;
 mod icons;
 mod lang;
+mod life;
 mod panels;
 mod profiles;
 mod react;
 mod session;
+mod shell;
 mod stage;
 mod theme;
 mod unsent;
@@ -15,6 +17,7 @@ use attach::Fit;
 use crossbeam_channel::Receiver;
 use eframe::egui::*;
 use lang::{server_text, t, tf};
+pub use life::open;
 use session::{Action, Kind, Profile, Session, View};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,30 +73,6 @@ fn shade(ui: &Ui, area: Rect, top: Color32, bottom: Color32) {
     mesh.add_triangle(0, 2, 3);
     ui.painter().with_clip_rect(area).add(mesh);
 }
-pub fn open() -> anyhow::Result<()> {
-    let icon = image::load_from_memory(LOGO)?.to_rgba8();
-    let viewport = ViewportBuilder::default()
-        .with_title("Wyrmchime")
-        .with_app_id("wyrmchime")
-        .with_inner_size(FULL.1)
-        .with_min_inner_size(FULL.0)
-        // Only the overlay is, but all windows share this choice.
-        .with_transparent(true)
-        .with_icon(IconData {
-            width: icon.width(),
-            height: icon.height(),
-            rgba: icon.into_raw(),
-        });
-    eframe::run_native(
-        "Wyrmchime",
-        eframe::NativeOptions {
-            viewport: window::WindowState::load().apply(viewport),
-            ..Default::default()
-        },
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
-}
 /// The one dialog that may be open.
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
@@ -125,6 +104,14 @@ enum Picked {
     Target(session::Shared, Option<PathBuf>),
 }
 struct App {
+    shell: shell::Shell,
+    /// The window is closed, the app goes on.
+    hidden: bool,
+    quitting: bool,
+    /// Frames since the start in the tray.
+    frames: u8,
+    /// The system starts the app at login.
+    at_login: bool,
     normal: window::WindowState,
     favorites: profiles::Editor,
     before_audio: wyrmchime::audio::Settings,
@@ -200,7 +187,7 @@ struct App {
     picker: Option<Receiver<Picked>>,
 }
 impl App {
-    fn new(ctx: &Context) -> Self {
+    fn new(ctx: &Context, shell: shell::Shell) -> Self {
         update::tidy();
         let profile = Profile::load();
         theme::set(&profile.theme);
@@ -208,6 +195,11 @@ impl App {
         lang::set(&profile.lang);
         let [logo, art] = pictures(ctx);
         Self {
+            shell,
+            hidden: false,
+            quitting: false,
+            frames: 0,
+            at_login: false,
             normal: window::WindowState::load(),
             favorites: Default::default(),
             before_audio: profile.settings.clone(),
@@ -274,6 +266,7 @@ impl App {
         self.armed = false;
         if dialog == Dialog::Audio {
             self.before_audio = self.profile.settings.clone();
+            self.at_login = shell::login::on(life::PROGRAM);
         }
         if matches!(dialog, Dialog::Audio | Dialog::Camera) {
             self.session.act(Action::Refresh)
@@ -882,8 +875,13 @@ impl App {
             State::Ready => {
                 let b = btn(icons::REFRESH_CW, "Neu starten", Tone::Primary);
                 if ui.add(b).clicked() {
+                    // The new copy must not take us for the running one.
+                    let _ = std::fs::remove_file(wyrmchime::profile_dir().join("instance"));
                     match self.updater.restart() {
-                        Ok(()) => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+                        Ok(()) => {
+                            self.quitting = true;
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close)
+                        }
                         Err(e) => self.say(e.to_string()),
                     }
                 }
@@ -961,15 +959,8 @@ fn invite_dialog() -> Option<PathBuf> {
         .add_filter(t("Einladung"), &["wc"])
         .pick_file()
 }
-impl eframe::App for App {
-    /// The window can be transparent for the sake of the overlay, but is not.
-    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
-        look().bg.to_normalized_gamma_f32()
-    }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.normal.store()
-    }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+impl App {
+    fn frame(&mut self, ui: &mut Ui) {
         if !self.compact {
             self.normal.rescue(ui.ctx());
             self.normal.observe(ui.ctx())

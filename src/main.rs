@@ -6,7 +6,10 @@ fn main() -> anyhow::Result<()> {
         [mode, addr, file] if mode == "server" => wyrmchime::server::run(addr, file),
         [mode, from, file] if mode == "restore" => wyrmchime::backup::restore(from, file),
         #[cfg(feature = "desktop")]
-        [] => desktop::open(),
+        [] => desktop::open(false),
+        // Started by the system at login.
+        #[cfg(feature = "desktop")]
+        [a] if a == "--tray" => desktop::open(true),
         _ => anyhow::bail!("wyrmchime server 0.0.0.0:7443 einladung.wc"),
     }
 }

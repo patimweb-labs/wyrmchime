@@ -1521,6 +1521,8 @@ impl App {
                 ui.add_space(4.);
                 switch(ui, &mut self.profile.notify, "Neue Nachrichten melden");
                 ui.add_space(4.);
+                self.life_settings(ui);
+                ui.add_space(4.);
                 hint(ui, "Wer spricht, über dem Spiel zeigen");
                 let sides = ["Aus", "Links", "Rechts"];
                 if let Some(i) = segments(ui, &sides, Some(self.profile.overlay)) {
