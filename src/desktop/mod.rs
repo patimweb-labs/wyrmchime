@@ -8,6 +8,7 @@ mod react;
 mod session;
 mod stage;
 mod theme;
+mod unsent;
 mod widgets;
 mod window;
 use attach::Fit;

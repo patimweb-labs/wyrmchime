@@ -1285,6 +1285,7 @@ impl App {
     fn composer(&mut self, ui: &mut Ui) {
         const MAX: usize = wyrmchime::server::TEXT;
         self.sending(ui);
+        self.unsent(ui);
         if self.dm != 0 {
             let name = self.v.display(self.dm);
             ui.horizontal(|ui| {

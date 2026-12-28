@@ -155,6 +155,8 @@ pub struct Line {
 pub struct View {
     pub generation: u64,
     pub scoped: bool,
+    /// Own messages the server has not returned yet.
+    pub outbox: super::unsent::Outbox,
     pub ready: bool,
     pub connecting: bool,
     /// The connection broke and is being made again.
@@ -248,9 +250,13 @@ impl View {
     fn history(&mut self, all: Vec<wyrmchime::net::identity::Written>) {
         let newest = self.chat.iter().map(|m| m.id).max().unwrap_or(0);
         let today = jiff::Zoned::now().date();
+        let own = self.people.get(&self.me).map(|p| p.uid);
         for (id, uid, name, at, text) in all {
             if id <= newest {
                 continue;
+            }
+            if Some(uid) == own {
+                self.outbox.in_history(self.room, &text)
             }
             let at = jiff::Timestamp::from_second(at)
                 .unwrap_or_default()
@@ -335,6 +341,9 @@ impl Destination {
 }
 pub enum Action {
     Chat(Destination, Vec<u8>),
+    /// A message that did not arrive, once more or not at all.
+    Resend(u64),
+    Discard(u64),
     Connect(Box<Profile>),
     /// Out of the call, but still connected.
     HangUp,
@@ -644,6 +653,7 @@ impl Call {
     /// Keep room and chat visible while reconnecting.
     fn lose(&mut self) {
         self.invalidate_room();
+        self.v.outbox.lost();
         self.v.scoped = false;
         self.v.gains.clear();
         self.v.whispers.clear();
@@ -804,6 +814,13 @@ impl Call {
             Send(d) => self.send(d),
             Chat(to, msg) => {
                 if to.valid(&self.v) {
+                    let text = match msg.as_slice() {
+                        [4, text @ ..] | [15, _, text @ ..] => std::str::from_utf8(text).ok(),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        self.v.outbox.add(self.v.room, to.uid, text)
+                    }
                     self.send(to.wrap(&self.v, msg))
                 } else {
                     self.v.post(
@@ -812,6 +829,17 @@ impl Call {
                         "Empfänger geändert. Versand abgebrochen.".into(),
                     )
                 }
+            }
+            Resend(id) => {
+                let slot = self.v.outbox.all.iter().find(|p| p.id == id);
+                if let Some(slot) = slot.and_then(|p| p.slot(&self.v)) {
+                    if let Some(p) = self.v.outbox.take(id) {
+                        self.action(Chat(self.v.destination(slot), p.message(slot)), sys)
+                    }
+                }
+            }
+            Discard(id) => {
+                self.v.outbox.take(id);
             }
             Files(paths, to) => {
                 if to.valid(&self.v) {
@@ -1091,6 +1119,7 @@ impl Call {
                 }
                 if d[0] == self.v.me && self.v.room != d[1] {
                     self.invalidate_room();
+                    self.v.outbox.moved();
                     self.end_whisper();
                     self.deck.clear();
                     self.v.whispers.clear();
@@ -1142,6 +1171,9 @@ impl Call {
                 }
             }
             4 if d.len() > 5 => {
+                if d[0] == self.v.me {
+                    self.v.outbox.arrived(0, &text(&d[5..]))
+                }
                 self.v.post(Kind::Room, d[0], text(&d[5..]));
                 self.v.number(&d[1..5]);
             }
@@ -1306,6 +1338,10 @@ impl Call {
                 }
             }
             15 if d.len() > 6 => {
+                if d[0] == self.v.me {
+                    let uid = self.v.people.get(&d[1]).map_or(0, |p| p.uid);
+                    self.v.outbox.arrived(uid, &text(&d[6..]))
+                }
                 let (kind, who) = if d[0] == self.v.me {
                     (Kind::PrivateTo, d[1])
                 } else {
@@ -1363,6 +1399,7 @@ impl Call {
     }
     fn tick(&mut self, sys: Option<&sdl2::AudioSubsystem>) {
         let mut finished = false;
+        self.v.outbox.tidy();
         self.come_back();
         for _ in 0..96 {
             let Some(m) = self.net.as_mut().and_then(Network::poll) else {

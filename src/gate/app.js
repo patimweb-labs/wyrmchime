@@ -120,7 +120,7 @@ const S = {
   ws: null, ready: false, lost: false, me: 0, uid: 0, room: LOBBY, rooms: {}, people: new Map(), chat: [],
   muted: true, deaf: false, away: false, speaking: new Map(), whispers: new Map(), gains: new Map(), source: 0, viewers: 0, watching: false,
   camera: false, sharing: false, transcript: 3, declined: false, dm: 0, rtt: 0, unread: 0,
-  name: store.get('name', ''), link: '', tries: 0, back: null,
+  name: store.get('name', ''), link: '', tries: 0, back: null, quiet: 0, unsent: [],
 };
 const send = (...parts) => {
   if (S.ws?.readyState !== 1) return;
@@ -146,6 +146,41 @@ function resetRoom(lost = false) {
   S.gains.clear(); S.whispers.clear(); S.speaking.clear();
   S.source = 0; S.watching = false;
 }
+// The server returns what it accepted. Whatever is missing when the connection
+// breaks can be sent again, but never on its own: it could appear twice.
+const sameText = (sent, shown) => sent === shown || sent.startsWith('/') && shown.startsWith('\u0002');
+function arrived(uid, shown) {
+  const i = S.unsent.findIndex(m => !m.failed && m.uid === uid && sameText(m.text, shown));
+  if (i >= 0) S.unsent = S.unsent.filter((m, j) => m.failed || j > i);
+  drawUnsent();
+}
+function say(text) {
+  const uid = S.dm ? S.people.get(S.dm)?.uid : 0;
+  S.unsent.push({ room: S.room, uid, text, at: Date.now(), failed: false });
+  if (S.unsent.length > 50) S.unsent.shift();
+  if (S.dm) chatSend(15, S.dm, text); else chatSend(4, text);
+}
+function unsentTo(m) {
+  if (!S.ready || S.lost) return;
+  return m.uid ? [...S.people].find(p => p[1].uid === m.uid)?.[0] : m.room === S.room ? 0 : undefined;
+}
+function drawUnsent() {
+  const now = Date.now();
+  S.unsent = S.unsent.filter(m => m.failed || now - m.at < 30000);
+  const box = $('#unsent');
+  if (!box) return;
+  const drop = m => { S.unsent = S.unsent.filter(o => o !== m); drawUnsent(); };
+  box.replaceChildren(...S.unsent.filter(m => m.failed || now - m.at > 2000).slice(0, 4).map(m => {
+    const slot = unsentTo(m);
+    const again = button('', 'send', t('Erneut senden'), () => {
+      const old = S.dm; S.dm = slot; say(m.text); S.dm = old; drop(m);
+    });
+    again.disabled = slot === undefined;
+    return h('div.unsent', {}, icon(m.failed ? 'alert' : 'send'), h('b', {}, t(m.failed ? 'Nicht angekommen' : 'Wird gesendet …')), h('span', {}, m.text),
+      m.failed && again, m.failed && button('.plain', 'x', t('Verwerfen'), () => drop(m)));
+  }));
+}
+setInterval(() => { if (S.unsent.length) drawUnsent(); }, 1000);
 function chatSend(...parts) {
   if (!S.ready || S.lost) return;
   const uid = S.dm ? S.people.get(S.dm)?.uid : 0;
@@ -171,6 +206,7 @@ function connect() {
   let first = true;
   ws.onmessage = async ({ data }) => {
     const m = new Uint8Array(data);
+    if (ws === S.ws) S.quiet = 0;
     if (first) {
       first = false;
       try {
@@ -183,7 +219,9 @@ function connect() {
     }
     if (ws === S.ws) handle(m[0], m.subarray(1));
   };
-  ws.onclose = e => {
+  ws.onclose = e => gone(ws, e);
+}
+function gone(ws, e) {
     if (ws !== S.ws) return;
     S.ws = null;
     // The server decided this. Anything else was an accident.
@@ -191,15 +229,16 @@ function connect() {
     if (S.ready || S.back) {
       S.back ||= { room: S.room, muted: S.muted, since: Date.now() };
       if (Date.now() - S.back.since > 600000) { leave(t('Die Verbindung wurde getrennt.')); return; }
+      for (const m of S.unsent) m.failed = true;
       resetRoom(true); S.scoped = false;
       S.lost = true; S.ready = false; S.me = 0; S.people.clear();
       stopVideo(); stopCamera(); stopShare(); audio.stop();
       draw();
       setTimeout(() => { if (S.lost && !S.ws) connect(); }, [1000, 2000, 4000, 8000, 15000][Math.min(S.tries++, 4)]);
     } else fail(t('Der Server nimmt keine Verbindung an.'));
-  };
 }
 function leave(why) {
+  S.unsent = [];
   resetRoom(); S.scoped = false;
   const ws = S.ws;
   S.ws = null;
@@ -220,7 +259,7 @@ function handle(kind, d) {
       break;
     case 2: audio.play(d[0], d[1] & 127, d.subarray(4)); if (d[1] & 128) S.whispers.set(d[0], performance.now()); break;
     case 3: person(d[0], d[1], json(d.subarray(2))); break;
-    case 4: post('room', d[0], u32(d.subarray(1)), { text: text(d.subarray(5)) }); break;
+    case 4: if (d[0] === S.me) arrived(0, text(d.subarray(5))); post('room', d[0], u32(d.subarray(1)), { text: text(d.subarray(5)) }); break;
     case 5:
       S.people.delete(d[0]); S.speaking.delete(d[0]); audio.forget(d[0]); forget(d[0], CAM);
       if (S.dm === d[0]) target(0);
@@ -238,6 +277,7 @@ function handle(kind, d) {
     case 13: S.rooms = json(d); drawRooms(); break;
     case 15: {
       const mine = d[0] === S.me;
+      if (mine) arrived(S.people.get(d[1])?.uid, text(d.subarray(6)));
       post(mine ? 'to' : 'from', mine ? d[1] : d[0], u32(d.subarray(2)), { text: text(d.subarray(6)) });
       break;
     }
@@ -255,7 +295,12 @@ function handle(kind, d) {
     case 40: S.scoped = true; break;
     case 32: {
       const newest = Math.max(0, ...S.chat.map(m => m.id));
-      for (const [id, uid, name, at, text] of json(d)) if (id > newest) S.chat.push({ kind: 'room', id, uid, name, text, time: clock(at) });
+      for (const [id, uid, name, at, text] of json(d)) if (id > newest) {
+        S.chat.push({ kind: 'room', id, uid, name, text, time: clock(at) });
+        // It did arrive, only the answer was lost.
+        const i = uid === S.uid ? S.unsent.findIndex(m => m.failed && !m.uid && m.room === S.room && sameText(m.text, text)) : -1;
+        if (i >= 0) S.unsent.splice(i, 1);
+      }
       drawChat(true); break;
     }
     case 255: S.rtt = Math.round(performance.now() - new DataView(d.buffer, d.byteOffset, 8).getFloat64(0)); break;
@@ -264,6 +309,8 @@ function handle(kind, d) {
 const find = d => { const id = u32(d); return S.chat.findLast(m => m.id === id); };
 setInterval(() => {
   if (!S.ready) return;
+  // A browser may take minutes to notice that nobody answers any more.
+  if (++S.quiet > 5) { const ws = S.ws; ws?.close(); gone(ws, { code: 1006 }); return; }
   const b = new DataView(new ArrayBuffer(8));
   b.setFloat64(0, performance.now());
   send(255, new Uint8Array(b.buffer));
@@ -283,7 +330,7 @@ function person(id, room, p) {
     page();
   }
   if (id === S.me && room !== S.room) {
-    resetRoom();
+    resetRoom(); S.unsent = S.unsent.filter(m => m.failed);
     S.room = room; S.people.clear(); S.speaking.clear(); S.gains.clear(); S.chat = []; S.dm = 0; S.transcript = 3; S.declined = false;
     stopVideo(); stopCamera(); stopShare(); S.source = 0; S.watching = false;
     if (room === LOBBY) { S.muted = true; audio.stop(); state(); } else audio.start().then(() => audio.clear());
@@ -733,7 +780,7 @@ function page() {
     const s = input.value.trim();
     if (!s || !S.ready || S.lost) return;
     if (enc.encode(s).length > 2000) { toast(t('Die Nachricht ist zu lang.')); return; }
-    if (S.dm) chatSend(15, S.dm, s); else chatSend(4, s);
+    say(s);
     input.value = ''; input.style.height = ''; stick = true;
   };
   input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); write(); } };
@@ -745,7 +792,7 @@ function page() {
   const main = h('div.main', {},
     h('nav.side', {}, h('div.head', {}, h('img', { src: 'icon.png', alt: '' }), h('div', {}, h('b', {}, 'Wyrmchime'), h('span.dim', { id: 'rtt' }, ''))), h('div', { id: 'rooms' })),
     h('main.stage', {}, h('header.top', {}, h('button.icon.menu', { onclick: e => { e.stopPropagation(); main.classList.add('open'); }, 'aria-label': t('Sprachräume') }, icon('users')), h('h1', { id: 'title' })),
-      h('div.notes'), h('div.videos'), chat, h('div', { id: 'to' }),
+      h('div.notes'), h('div.videos'), chat, h('div', { id: 'unsent' }), h('div', { id: 'to' }),
       h('div.write', {}, pick, button('', 'clip', t('Dateien senden'), () => { picking = targetVersion; pick.click(); }), input, button('.gold', 'send', t('Senden'), write))),
     h('footer.bar'));
   main.onclick = e => { if (!e.target.closest('.side')) main.classList.remove('open'); };

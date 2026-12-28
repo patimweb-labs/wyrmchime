@@ -45,6 +45,19 @@ async function check() {
     await input.fill('private, interrupted');
     await interrupt();
     assert.equal(await input.inputValue(),'');
+    await p.locator('#unsent > *').waitFor({ state: 'detached' });
+    // Nothing gets through any more. The page has to notice that by itself.
+    await p.evaluate(() => { window.lastSocket.send = () => {}; });
+    await input.fill('lost on the way');
+    await input.press('Enter');
+    await p.locator('#unsent').getByText('lost on the way').waitFor();
+    await p.locator('#lost').waitFor({ timeout: 25000 });
+    await p.locator('#lost').waitFor({ state: 'detached' });
+    assert.equal(await p.locator('.chat').getByText('lost on the way').count(), 0);
+    await p.locator('#unsent button').first().click();
+    await p.locator('.chat').getByText('lost on the way').waitFor();
+    await p.locator('#unsent > *').waitFor({ state: 'detached' });
+    assert.equal(await p.locator('.chat').getByText('lost on the way').count(), 1);
     await input.fill('draft in first room');
     await p.locator('button.room').nth(2).click();
     await p.waitForFunction(()=>document.querySelector('textarea').value==='');

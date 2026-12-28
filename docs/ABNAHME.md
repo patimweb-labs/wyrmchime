@@ -7,9 +7,9 @@
 | Prüfung | Ergebnis |
 | --- | --- |
 | Rust 1.100, Linux x86_64 | Formatierung, Clippy mit Warnungen als Fehler und optimierter Build bestanden |
-| Automatisierte Tests | 78 reguläre Tests und 6 separat gestartete Sondertests bestanden |
+| Automatisierte Tests | 79 reguläre Tests und 6 separat gestartete Sondertests bestanden |
 | Chat und Dateien | Der Server lehnt falsche Räume und veraltete Empfänger-IDs ab. Tests decken unter anderem Privatnachrichten, Uploads, Rechte und die Wiederverwendung einer Teilnehmernummer ab |
-| Chromium mit lokalem Server | Anmeldung, Raumwechsel, Wechsel vom Raum zu einer Person und zurück, Löschen der Entwürfe und Nachricht mit Serverantwort bestanden. Nach einem Verbindungsabbruch bleibt der Entwurf für den Raum stehen, der für eine Person nicht |
+| Chromium mit lokalem Server | Anmeldung, Raumwechsel, Wechsel vom Raum zu einer Person und zurück, Löschen der Entwürfe und Nachricht mit Serverantwort bestanden. Nach einem Verbindungsabbruch bleibt der Entwurf für den Raum stehen, der für eine Person nicht. Eine unterwegs verlorene Nachricht wird angezeigt und genau einmal nachgesendet |
 | Audio und Video | SDL mit künstlichem Signal, X11-Aufnahme, Wiedergabe einer erzeugten H.264-Datei mit Ton und Sprung im Video bestanden |
 | Paketverlust | Decoder mit 1, 5, 10 und 20 Prozent simuliertem Verlust, variablen Laufzeiten und einem Verzögerungsschub erholt sich. Geprüft wurden endliche Werte und die Rückkehr eines messbaren Signals |
 | Betrieb | 64 Teilnehmer in einem Raum, 100 Raumwechsel in rund 20 Sekunden, zehn Gastverbindungen und zehn Ein- und Ausschaltvorgänge für die Freigabe bestanden. Der Lasttest schaltet die Freigabe auf Protokollebene |

@@ -109,6 +109,7 @@ mod tests {
         let sources = [
             include_str!("mod.rs"),
             include_str!("profiles.rs"),
+            include_str!("unsent.rs"),
             include_str!("attach.rs"),
             include_str!("react.rs"),
             include_str!("../net/files.rs"),
