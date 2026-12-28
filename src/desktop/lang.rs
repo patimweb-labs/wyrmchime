@@ -154,7 +154,10 @@ mod tests {
     /// The page in the browser uses the same table.
     #[test]
     fn the_web_page_is_translated_too() {
-        let src = include_str!("../gate/app.js");
+        let src = concat!(
+            include_str!("../gate/app.js"),
+            include_str!("../gate/extra.js")
+        );
         let (mut missing, mut found) = (vec![], 0);
         for (at, _) in src.match_indices("t(") {
             if src[..at].ends_with(|c: char| c.is_alphanumeric() || c == '.') {

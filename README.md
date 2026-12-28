@@ -85,6 +85,13 @@ Alle Daten liegen in `daten/`. Bei jedem Push auf `main` bringt `.gitea/workflow
 
 Auf TCP 7443 liegt eine Seite für den Browser. Browser geben Mikrofon und Kamera nur über HTTPS frei, davor gehört also ein Proxy wie nginx mit Zertifikat und eingeschalteten WebSockets. Admins erstellen die Links unter **Rechte und Räume → Einladen**. Läuft ein Link ab oder wird er widerrufen, verlieren Gäste, die darüber kamen, den Zugang. Wer eine Rolle bekommen hat, bleibt. Im Browser läuft der Ton über TCP und stockt auf schlechten Leitungen eher als in der App.
 
+Der Web-Client kann fast alles, was die App kann: Würfel, Emojis, GIFs, Effekte, Flüstern, Push-to-Talk, Mikrofonassistent, Klänge, Mitschrift, Moderation, Räume, Einladungen, Protokoll, Sicherung, Designs und Sprachwahl. Diese Unterschiede bleiben:
+
+- Push-to-Talk wirkt nur, solange die Seite aktiv ist.
+- Kamerahintergründe und die freigestellte Kamera in der Freigabe gibt es nur in der App.
+- Klänge und Einstellungen bleiben im jeweiligen Browser.
+- Serverprofile, kompaktes Fenster, Anzeige über dem Spiel und eigene Mauszeiger gibt es nur in der App.
+
 **Auf dem Handy** lässt sich die Seite als App installieren: unter Android mit **Als App installieren**, auf dem iPhone über **Teilen → Zum Home-Bildschirm**, noch vor dem Beitreten. Das iPhone hält Mikrofon und Ton an, sobald die App im Hintergrund ist. Benachrichtigungen kommen nur, solange die App noch läuft.
 
 ### Sicherung

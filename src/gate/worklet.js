@@ -2,17 +2,19 @@
 // voices of the others behind a small buffer that evens out late packets.
 const FRAME = 960, START = 2880, MOST = 14400;
 class Mic extends AudioWorkletProcessor {
-  constructor() { super(); this.pcm = new Float32Array(FRAME); this.at = 0; }
-  process([input]) {
-    const c = input[0];
-    if (c) for (let i = 0; i < c.length; i++) {
-      this.pcm[this.at++] = c[i];
-      if (this.at === FRAME) {
-        this.port.postMessage(this.pcm, [this.pcm.buffer]);
-        this.pcm = new Float32Array(FRAME);
-        this.at = 0;
-      }
-    }
+  constructor() { super(); this.at = 0; this.pcm = [null, null]; }
+  // The first input is the microphone, the second the own sounds.
+  process(inputs) {
+    const n = (inputs[0][0] || inputs[1][0])?.length;
+    if (!n) return true;
+    for (let k = 0; k < 2; k++) if (inputs[k][0]) (this.pcm[k] ||= new Float32Array(FRAME)).set(inputs[k][0].subarray(0, FRAME - this.at), this.at);
+    this.at += n;
+    if (this.at < FRAME) return true;
+    this.port.postMessage(this.pcm, this.pcm.filter(p => p).map(p => p.buffer));
+    this.pcm = [null, null];
+    // Blocks of 128 do not fit into 960 evenly.
+    this.at -= FRAME;
+    for (let k = 0; k < 2 && this.at; k++) if (inputs[k][0]) (this.pcm[k] = new Float32Array(FRAME)).set(inputs[k][0].subarray(n - this.at));
     return true;
   }
 }

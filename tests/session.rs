@@ -246,6 +246,19 @@ fn temporary(name: &str) -> (Server, PathBuf) {
     std::fs::create_dir(&path).unwrap();
     (Server::start(path.clone()), path)
 }
+/// The free UDP port of the server may be taken for TCP. Then there is no page.
+fn with_page(name: &str) -> (Server, PathBuf) {
+    for _ in 0..5 {
+        let (s, path) = temporary(name);
+        for _ in 0..20 {
+            if std::net::TcpStream::connect(&s.addr).is_ok() {
+                return (s, path);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    panic!("no free port for the page")
+}
 #[test]
 fn only_the_sharer_can_end_a_share() {
     let (s, path) = temporary("share");
@@ -1047,7 +1060,7 @@ fn session_endurance() {
 #[test]
 #[ignore = "Requires Node and Playwright with Chromium"]
 fn browser_draft_switch() {
-    let (s, path) = temporary("web-ui");
+    let (s, path) = with_page("web-ui");
     let mut a = s.connect("owner");
     a.get(3, "Mira");
     a.send(6, s.code.as_ref().unwrap().as_bytes());
@@ -1062,4 +1075,63 @@ fn browser_draft_switch() {
     drop((a, s));
     let _ = std::fs::remove_dir_all(path);
     assert!(result.success());
+}
+#[test]
+#[ignore = "Requires Node and Playwright with Chromium"]
+fn browser_features() {
+    let (s, path) = with_page("web-features");
+    let mut a = s.connect("owner");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    a.send(33, b"\x00\x01Test");
+    let link = String::from_utf8(a.get(33, "")).unwrap();
+    let mut child = Command::new("node")
+        .arg("tests/web.cjs")
+        .env("WC_TEST_URL", format!("http://{}/#{link}", s.addr))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, lines) = std::sync::mpsc::channel();
+    let out = BufReader::new(child.stdout.take().unwrap());
+    thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let (mut promoted, mut heard, mut whispers) = (false, 0, false);
+    let result = loop {
+        while let Some(m) = a.0.poll() {
+            if m[1] == 13 && !promoted {
+                let rooms: serde_json::Value = serde_json::from_slice(&m[2..]).unwrap();
+                let all = rooms.as_object().unwrap().values();
+                let mut all = all.flat_map(|r| r["people"].as_array().unwrap());
+                if let Some(p) = all.find(|p| p["name"] == "Lina") {
+                    a.send(7, format!("admin {}", p["uid"]).as_bytes());
+                    promoted = true
+                }
+            }
+            if m[1] == 2 {
+                heard += 1;
+                assert!(!whispers, "a whisper reached somebody else");
+            }
+        }
+        match lines.try_recv().as_deref() {
+            // What was said before may still be on its way.
+            Ok("WHISPER") => {
+                thread::sleep(Duration::from_millis(300));
+                while a.0.poll().is_some() {}
+                whispers = true
+            }
+            Ok("OVER") => whispers = false,
+            _ => (),
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(3))
+    };
+    drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+    assert!(result.success() && promoted && heard > 0);
 }

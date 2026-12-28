@@ -56,11 +56,14 @@ xvfb-run -a env -u WAYLAND_DISPLAY ./build.sh test --lib virtual_display -- --ig
 WYRMCHIME_VIDEO=/pfad/zum/test.mp4 ./build.sh test --lib plays_and_jumps -- --ignored
 ./build.sh test --lib real_pages -- --ignored
 ./build.sh test --test session browser_draft_switch -- --ignored
+./build.sh test --test session browser_features -- --ignored
 ./build.sh test --test session session_endurance -- --ignored --nocapture
 WYRMCHIME_SOAK_SECONDS=28800 ./build.sh test --test session session_endurance -- --ignored --nocapture
 ```
 
-Der Browsertest benötigt Node mit Playwright und Chromium. Optional gibt `WC_CHROMIUM` den Pfad zur ausführbaren Datei an. Für den Medientest eignet sich ein vier Sekunden langes MP4 mit H.264, 30 Bildern pro Sekunde und AAC-Ton. Der Vorschautest ruft externe Testseiten auf.
+`browser_features` spielt mit zwei Personen die Funktionen des Web-Clients durch. Mitschrift, GIF-Suche und die Antwort auf eine Sicherung werden dabei eingespielt, weil der Testserver sie nicht anbietet. `WC_SHOTS` nennt einen Ordner für Bildschirmfotos.
+
+Die Browsertests benötigen Node mit Playwright und Chromium. Optional gibt `WC_CHROMIUM` den Pfad zur ausführbaren Datei an. Für den Medientest eignet sich ein vier Sekunden langes MP4 mit H.264, 30 Bildern pro Sekunde und AAC-Ton. Der Vorschautest ruft externe Testseiten auf.
 
 ## Manuelle Prüfschritte für die Profile
 

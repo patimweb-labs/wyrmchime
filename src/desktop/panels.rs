@@ -1786,6 +1786,12 @@ impl App {
         for (at, uid, name, what, about) in &self.v.log {
             let at = jiff::Timestamp::from_second(*at).unwrap_or_default();
             let at = at.to_zoned(jiff::tz::TimeZone::system());
+            // Older servers left this empty for a move.
+            let what = if what.is_empty() {
+                "Person verschoben"
+            } else {
+                what
+            };
             let mut line = t(what).to_owned();
             if !about.is_empty() {
                 line += " · ";

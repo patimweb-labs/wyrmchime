@@ -66,6 +66,11 @@ pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool:
     let app = Router::new()
         .route("/", file!("index.html", "text/html; charset=utf-8"))
         .route("/app.js", file!("app.js", JS))
+        .route("/extra.js", file!("extra.js", JS))
+        .route(
+            "/emoji.tsv",
+            file!("../../assets/emoji.tsv", "text/plain; charset=utf-8"),
+        )
         .route("/worklet.js", file!("worklet.js", JS))
         .route("/style.css", file!("style.css", "text/css; charset=utf-8"))
         .route("/icon.png", file!("icon.png", "image/png"))
@@ -91,6 +96,30 @@ pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool:
             file!("../../assets/Inter-SemiBold.ttf", "font/ttf"),
         )
         .route("/lucide.ttf", file!("../../assets/lucide.ttf", "font/ttf"))
+        .route(
+            "/realm.ttf",
+            file!("../../assets/AlegreyaSans-Medium.ttf", "font/ttf"),
+        )
+        .route(
+            "/realm-bold.ttf",
+            file!("../../assets/AlegreyaSans-ExtraBold.ttf", "font/ttf"),
+        )
+        .route(
+            "/vault.ttf",
+            file!("../../assets/PlexMono-Regular.ttf", "font/ttf"),
+        )
+        .route(
+            "/vault-bold.ttf",
+            file!("../../assets/PlexMono-SemiBold.ttf", "font/ttf"),
+        )
+        .route(
+            "/pact.ttf",
+            file!("../../assets/Spectral-Medium.ttf", "font/ttf"),
+        )
+        .route(
+            "/pact-bold.ttf",
+            file!("../../assets/Spectral-Bold.ttf", "font/ttf"),
+        )
         .route("/ws", get(enter))
         .route("/datei/{token}", get(download).put(upload))
         .layer(DefaultBodyLimit::disable())

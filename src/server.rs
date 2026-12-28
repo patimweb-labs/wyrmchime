@@ -1474,7 +1474,8 @@ impl Hub {
                     }
                 }
                 if moved {
-                    self.note(id, what, &about)
+                    let about = format!("{about} → {}", self.rooms[&r].name);
+                    self.note(id, "Person verschoben", &about)
                 }
                 self.notice(
                     id,
