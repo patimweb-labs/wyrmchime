@@ -33,7 +33,7 @@ Die Stichprobe unter Xvfb mit Softwaregrafik lief jeweils fünf Sekunden bei stu
 
 Vor der letzten Änderung lagen die fünf Sekunden im ausgeblendeten Zustand bei 13,8 %. Im kurzen Raumwechseltest lag der Server zwischen 47.348 und 47.524 KiB RSS.
 
-Der achtstündige Test läuft separat unter dem einmaligen Benutzerdienst `wyrmchime-abnahme-8h.service`. Sein Protokoll liegt lokal in `dist/abnahme-8h.log`. Er begann vor der Änderung der Versionsnummer und den abschließenden UI-Korrekturen mit dem hier geprüften Servercode. Er prüft Raumwechsel, neue Gäste und Freigabezustände. Als bestanden gilt er erst, wenn im Protokoll am Ende `test result: ok` steht. Ein Beenden der Benutzersitzung oder ein Neustart kann den Lauf unterbrechen.
+Der achtstündige Test wurde am 28.12.2026 nach rund 78 Minuten auf Wunsch abgebrochen und gilt deshalb nicht als bestanden. Bis dahin gab es 1030 Wechsel ohne Fehler, der Speicherverbrauch blieb bei rund 46 MB. Das Protokoll liegt lokal in `dist/abnahme-8h.log`.
 
 ## Noch offen vor einer stabilen Freigabe
 
