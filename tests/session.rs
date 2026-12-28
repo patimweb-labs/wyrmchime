@@ -1135,3 +1135,24 @@ fn browser_features() {
     let _ = std::fs::remove_dir_all(path);
     assert!(result.success() && promoted && heard > 0);
 }
+/// The home server is built from a list of files. Whatever the page needs has
+/// to be on all of them.
+#[test]
+fn the_server_image_gets_every_file_of_the_page() {
+    let gate = include_str!("../src/gate/mod.rs");
+    let needed: Vec<_> = gate
+        .split("\"../../assets/")
+        .skip(1)
+        .map(|s| format!("assets/{}", s.split('"').next().unwrap()))
+        .collect();
+    assert!(needed.len() > 10);
+    for (name, list) in [
+        ("Dockerfile", include_str!("../Dockerfile")),
+        (".dockerignore", include_str!("../.dockerignore")),
+        ("deploy.yml", include_str!("../.gitea/workflows/deploy.yml")),
+    ] {
+        for n in &needed {
+            assert!(list.contains(n.as_str()), "{n} is missing in {name}");
+        }
+    }
+}

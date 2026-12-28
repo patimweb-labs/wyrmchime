@@ -16,7 +16,7 @@ on:
     branches: [main]
     paths:
       - 'src/**'
-      - 'assets/lang.tsv'
+      - 'assets/**'
       - 'Cargo.*'
       - 'build.rs'
       - 'Dockerfile'
@@ -44,7 +44,7 @@ jobs:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
           password: ${{ secrets.SSH_PASSWORD }}
-          source: src,assets/lang.tsv,assets/Inter-Regular.ttf,assets/Inter-SemiBold.ttf,assets/lucide.ttf,assets/icon.png,Cargo.toml,Cargo.lock,build.rs,Dockerfile,.dockerignore,docker-compose.yml,.env.example
+          source: src,assets/lang.tsv,assets/Inter-Regular.ttf,assets/Inter-SemiBold.ttf,assets/lucide.ttf,assets/icon.png,assets/emoji.tsv,assets/AlegreyaSans-Medium.ttf,assets/AlegreyaSans-ExtraBold.ttf,assets/PlexMono-Regular.ttf,assets/PlexMono-SemiBold.ttf,assets/Spectral-Medium.ttf,assets/Spectral-Bold.ttf,Cargo.toml,Cargo.lock,build.rs,Dockerfile,.dockerignore,docker-compose.yml,.env.example
           target: /opt/docker_files/wyrmchime_data/neu
           rm: true
 
