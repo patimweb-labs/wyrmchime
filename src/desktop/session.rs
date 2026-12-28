@@ -30,6 +30,8 @@ use wyrmchime::{
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    #[serde(deserialize_with = "super::profiles::readable")]
+    pub favorites: Vec<super::profiles::Favorite>,
     pub name: String,
     pub server: String,
     pub file: String,
@@ -53,6 +55,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            favorites: vec![],
             name: std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_default(),
@@ -150,6 +153,8 @@ pub struct Line {
 }
 #[derive(Default, Clone)]
 pub struct View {
+    pub generation: u64,
+    pub scoped: bool,
     pub ready: bool,
     pub connecting: bool,
     /// The connection broke and is being made again.
@@ -165,6 +170,7 @@ pub struct View {
     pub deaf: bool,
     pub away: bool,
     pub testing: bool,
+    pub reading: super::profiles::Reading,
     /// The push-to-talk key or button is held.
     pub talking: bool,
     /// Keys are visible while another window is active.
@@ -286,14 +292,56 @@ impl View {
             .unwrap_or_else(|| "?".into())
     }
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    generation: u64,
+    room: u8,
+    slot: u8,
+    uid: i64,
+}
+impl View {
+    /// A broken connection leads back to the same room, so a message for that
+    /// room may wait. One for a person may not: the slot can belong to
+    /// somebody else afterwards.
+    pub fn keeps_draft(&self, next: &View, dm: u8) -> bool {
+        dm == 0 && next.lost && self.room == next.room
+    }
+    pub fn destination(&self, slot: u8) -> Destination {
+        Destination {
+            generation: self.generation,
+            room: self.room,
+            slot,
+            uid: if slot == 0 {
+                0
+            } else {
+                self.people.get(&slot).map_or(-1, |p| p.uid)
+            },
+        }
+    }
+}
+impl Destination {
+    fn valid(self, v: &View) -> bool {
+        v.ready && !v.lost && self.uid >= 0 && self == v.destination(self.slot)
+    }
+    fn wrap(self, v: &View, message: Vec<u8>) -> Vec<u8> {
+        if !v.scoped {
+            return message;
+        }
+        let mut out = vec![40, self.room];
+        out.extend(self.uid.to_be_bytes());
+        out.extend(message);
+        out
+    }
+}
 pub enum Action {
-    Connect(Profile),
+    Chat(Destination, Vec<u8>),
+    Connect(Box<Profile>),
     /// Out of the call, but still connected.
     HangUp,
     Leave,
     Send(Vec<u8>),
     /// Files for the room (0) or one person.
-    Files(Vec<PathBuf>, u8),
+    Files(Vec<PathBuf>, Destination),
     ForgetGifs,
     /// Load something small into memory, and forget it again.
     Load(Token, u64),
@@ -311,8 +359,10 @@ pub enum Action {
     /// Wait for the next key. 0 stops waiting.
     Record(u32),
     Apply(Settings),
+    RetryAudio,
     Refresh,
     Test(bool),
+    Measure(u64, Settings),
     Tone,
     Gain(u8, f32),
     /// Only this person hears me, 0 for everybody again.
@@ -376,7 +426,7 @@ struct Call {
     cap: Option<Capture>,
     /// Files that wait, the one the server was asked about, and its number.
     sound: Option<Arc<dyn Source>>,
-    files: VecDeque<(PathBuf, u8)>,
+    files: VecDeque<(PathBuf, Destination)>,
     offered: Option<(PathBuf, String, u64, Instant)>,
     number: u8,
     camera: Option<Camera>,
@@ -570,14 +620,33 @@ impl Call {
             return;
         };
         self.number = self.number.wrapping_add(1);
-        let mut m = vec![24, self.number, to];
+        if !to.valid(&self.v) {
+            self.unsent(&name);
+            return;
+        }
+        let mut m = vec![24, self.number, to.slot];
         m.extend(size.to_be_bytes());
         m.extend(name.as_bytes());
-        self.send(m);
+        self.send(to.wrap(&self.v, m));
         self.offered = Some((path, name, size, Instant::now()));
     }
-    /// Keeps room and chat on the screen and tries again on its own.
+    /// Pending actions belong to one room and connection only.
+    fn invalidate_room(&mut self) {
+        self.v.generation = self.v.generation.wrapping_add(1);
+        self.files.clear();
+        self.offered = None;
+        if let Some((_, upload, _)) = self.v.upload.take() {
+            upload
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    /// Keep room and chat visible while reconnecting.
     fn lose(&mut self) {
+        self.invalidate_room();
+        self.v.scoped = false;
+        self.v.gains.clear();
+        self.v.whispers.clear();
         // Without the person, a whisper would reach everybody.
         let muted = self.v.muted || self.v.whisper != 0;
         self.v.whisper = 0;
@@ -630,6 +699,7 @@ impl Call {
         }
     }
     fn disconnect(&mut self) {
+        self.invalidate_room();
         self.deck.clear();
         self.back = None;
         self.files.clear();
@@ -643,6 +713,7 @@ impl Call {
         self.held = false;
         self.requested = false;
         self.v = View {
+            generation: self.v.generation,
             muted: true,
             devices: self.v.devices.clone(),
             cameras: self.v.cameras.clone(),
@@ -659,14 +730,20 @@ impl Call {
         {
             Ok(mut e) => {
                 e.deck = self.deck.clone();
+                e.gains = self.v.gains.clone();
                 self.v.audio_error.clear();
                 self.engine = Some(e);
             }
-            Err(e) => self.v.audio_error = e.to_string(),
+            Err(e) => {
+                self.v.audio_error = e.to_string();
+                self.v.muted = true;
+                self.v.testing = false;
+                self.state()
+            }
         }
     }
     fn in_call(&self) -> bool {
-        self.v.ready && self.v.room != LOBBY
+        self.v.ready && !self.v.lost && self.v.room != LOBBY
     }
     /// Outside a call the microphone closes once nothing needs it any more.
     fn rest(&mut self) {
@@ -710,7 +787,7 @@ impl Call {
         match a {
             Connect(p) => {
                 self.disconnect();
-                self.profile = p;
+                self.profile = *p;
                 *self.live.lock().unwrap() = self.profile.video.clone();
                 self.v.connecting = true;
                 self.net = Some(Network::start(
@@ -725,9 +802,26 @@ impl Call {
             }
             Leave => self.disconnect(),
             Send(d) => self.send(d),
+            Chat(to, msg) => {
+                if to.valid(&self.v) {
+                    self.send(to.wrap(&self.v, msg))
+                } else {
+                    self.v.post(
+                        Kind::System,
+                        0,
+                        "Empfänger geändert. Versand abgebrochen.".into(),
+                    )
+                }
+            }
             Files(paths, to) => {
-                if self.v.ready {
+                if to.valid(&self.v) {
                     self.files.extend(paths.into_iter().map(|p| (p, to)))
+                } else if !paths.is_empty() {
+                    self.v.post(
+                        Kind::System,
+                        0,
+                        "Empfänger geändert. Versand abgebrochen.".into(),
+                    )
                 }
             }
             ForgetGifs => self.v.gifs = None,
@@ -762,6 +856,7 @@ impl Call {
                     self.v.downloads.insert(f.token, t);
                 }
             }
+            Mute if self.engine.is_none() && self.in_call() => self.action(RetryAudio, sys),
             Mute => {
                 self.v.muted = !self.v.muted;
                 self.held = false;
@@ -794,17 +889,42 @@ impl Call {
                     e.gains = self.v.gains.clone()
                 }
             }
+            RetryAudio => {
+                self.v.muted = true;
+                self.held = false;
+                self.state();
+                if let Some(s) = sys {
+                    self.v.devices = audio::devices(s)
+                }
+                if self.in_call() {
+                    self.open_audio(sys)
+                }
+            }
             Refresh => {
                 self.v.cameras = video::camera::devices();
                 if let Some(s) = sys {
                     self.v.devices = audio::devices(s)
                 }
             }
+            Measure(id, settings) => {
+                self.profile.settings = settings;
+                self.v.reading = Default::default();
+                self.v.reading.id = id;
+                self.v.muted = true;
+                self.state();
+                self.open_audio(sys);
+                self.v.testing = self.engine.is_some();
+                if let Some(e) = &mut self.engine {
+                    e.gains = self.v.gains.clone();
+                    e.begin_measurement();
+                }
+            }
             Test(b) => {
+                self.v.reading = Default::default();
                 if b && self.engine.is_none() {
                     self.open_audio(sys)
                 }
-                self.v.testing = b;
+                self.v.testing = b && self.engine.is_some();
                 self.rest();
                 if b {
                     self.v.muted = true;
@@ -970,6 +1090,7 @@ impl Call {
                     self.receive();
                 }
                 if d[0] == self.v.me && self.v.room != d[1] {
+                    self.invalidate_room();
                     self.end_whisper();
                     self.deck.clear();
                     self.v.whispers.clear();
@@ -1076,6 +1197,7 @@ impl Call {
                     self.v.history(all)
                 }
             }
+            40 => self.v.scoped = true,
             30 if d.len() == 1 => self.v.giphy = d[0] & 1 != 0,
             5 if !d.is_empty() => {
                 if self.v.whisper == d[0] {
@@ -1240,6 +1362,7 @@ impl Call {
         }
     }
     fn tick(&mut self, sys: Option<&sdl2::AudioSubsystem>) {
+        let mut finished = false;
         self.come_back();
         for _ in 0..96 {
             let Some(m) = self.net.as_mut().and_then(Network::poll) else {
@@ -1272,6 +1395,14 @@ impl Call {
                 && (!e.settings.ptt || self.v.talking);
             let play = self.v.ready && self.v.room != LOBBY && permitted;
             let result = e.step(sys, !self.v.deaf, talk, self.v.testing, play);
+            if self.v.reading.id != 0 && self.v.testing {
+                self.v.reading.blocks = e.measurement().len();
+                if self.v.reading.blocks == audio::MEASURE_BLOCKS {
+                    self.v.reading.finish(e.measurement());
+                    finished = true;
+                    self.v.testing = false;
+                }
+            }
             self.v.level = e.level;
             self.v.played = e.played;
             self.v.rate = e.rate;
@@ -1299,6 +1430,9 @@ impl Call {
                     self.state()
                 }
             }
+        }
+        if finished {
+            self.rest()
         }
     }
 }
@@ -1391,4 +1525,50 @@ fn worker(
             },
         ));
     }
+}
+
+#[test]
+fn only_a_broken_connection_keeps_the_room_draft() {
+    let v = View {
+        ready: true,
+        room: 1,
+        ..Default::default()
+    };
+    let mut next = v.clone();
+    next.lost = true;
+    assert!(v.keeps_draft(&next, 0));
+    assert!(!v.keeps_draft(&next, 5));
+    next.room = 2;
+    assert!(!v.keeps_draft(&next, 0));
+    // Left on purpose, perhaps for another server.
+    assert!(!v.keeps_draft(&View::default(), 0));
+    assert!(!v.keeps_draft(&v, 0));
+}
+
+#[test]
+fn reject_old_file_chooser_after_move_disconnect_or_slot_reuse() {
+    let mut v = View {
+        ready: true,
+        room: 1,
+        ..Default::default()
+    };
+    v.people.insert(
+        5,
+        Person {
+            uid: 53,
+            ..Default::default()
+        },
+    );
+    let dm = v.destination(5);
+    let room = v.destination(0);
+    assert!(dm.valid(&v) && room.valid(&v));
+    v.people.get_mut(&5).unwrap().uid = 70;
+    assert!(!dm.valid(&v));
+    v.room = 2;
+    assert!(!room.valid(&v));
+    v.room = 1;
+    v.generation += 1;
+    assert!(!room.valid(&v));
+    v.lost = true;
+    assert!(!v.destination(0).valid(&v));
 }

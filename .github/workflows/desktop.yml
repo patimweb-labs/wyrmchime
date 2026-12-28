@@ -53,6 +53,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           xvfb-run -a cargo test --locked --lib virtual_display -- --ignored
+          SDL_AUDIODRIVER=disk cargo test --locked --test devices -- --ignored
+          cargo test --locked --test session session_endurance -- --ignored
           docker compose config -q
           docker compose build
           d=Wyrmchime-${{ matrix.name }}
@@ -103,4 +105,6 @@ jobs:
       - run: |
           cd dist
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" * --verify-tag --generate-notes --title "Wyrmchime ${GITHUB_REF_NAME#v}"
+          extra=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${extra[@]}" * --verify-tag --generate-notes --title "Wyrmchime ${GITHUB_REF_NAME#v}"

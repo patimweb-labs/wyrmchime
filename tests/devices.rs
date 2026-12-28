@@ -49,6 +49,18 @@ fn disk_audio() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    engine.begin_measurement();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while engine.measurement().len() < wyrmchime::audio::MEASURE_BLOCKS && Instant::now() < deadline
+    {
+        assert!(engine.step(&sys, true, true, true, true)?.is_empty());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(engine.measurement().len(), wyrmchime::audio::MEASURE_BLOCKS);
+    assert!(engine
+        .measurement()
+        .iter()
+        .any(|(rms, peak)| *rms > 0.01 && peak >= rms));
     drop(engine);
     let data = std::fs::read(out)?;
     let peak = data

@@ -974,3 +974,92 @@ fn backups_restore_the_server_and_deeds_are_noted() {
     drop((a, s));
     let _ = std::fs::remove_dir_all(path);
 }
+
+#[test]
+fn bound_chat_checks_room_and_recipient() {
+    let (s, path) = temporary("bound");
+    let mut a = s.connect("a");
+    a.get(40, "");
+    a.get(3, "Mira");
+    let mut b = s.connect("b");
+    let peer = b.get(3, "Mira");
+    let slot = peer[0];
+    let uid = serde_json::from_slice::<wyrmchime::server::Person>(&peer[2..])
+        .unwrap()
+        .uid;
+    let packet =
+        |room: u8, target: i64, data: &[u8]| [&[room][..], &target.to_be_bytes(), data].concat();
+    a.send(40, &packet(2, 0, b"\x04wrong"));
+    a.get(8, "abgebrochen");
+    a.send(40, &packet(1, uid + 1, &[15, slot, b'x']));
+    a.get(8, "abgebrochen");
+    a.send(40, &packet(2, 0, &[24, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'x']));
+    assert_eq!(a.get(24, ""), [3]);
+    a.get(8, "abgebrochen");
+    a.send(40, &packet(1, uid, &[15, slot, b'y']));
+    assert_eq!(b.get(15, "")[6..], [b'y']);
+    a.send(40, &packet(1, 0, b"\x04ok"));
+    assert_eq!(&b.get(4, "")[5..], b"ok");
+    drop((a, b, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+#[ignore = "Repeated real connections, room changes and shares. Set WYRMCHIME_SOAK_SECONDS for a long run."]
+fn session_endurance() {
+    let (s, path) = temporary("endurance");
+    let start = Instant::now();
+    let seconds = std::env::var("WYRMCHIME_SOAK_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0u64);
+    let mut a = s.connect("persistent");
+    let slot = a.get(3, "Mira")[0];
+    let mut count = 0;
+    while count < 100 || start.elapsed().as_secs() < seconds {
+        if count % 10 == 0 {
+            let mut guest = s.connect("guest");
+            guest.get(3, "Mira");
+            a.send(11, &[1]);
+            while guest.get(11, "")[0] != slot {}
+            while a.get(11, "")[0] != slot {}
+            a.send(11, &[0]);
+            assert_eq!(a.get(11, "")[0], 0);
+            let rss = std::fs::read_to_string(format!("/proc/{}/status", s.child.id()))
+                .unwrap_or_default();
+            eprintln!(
+                "{}s {count} changes {}",
+                start.elapsed().as_secs(),
+                rss.lines().find(|x| x.starts_with("VmRSS:")).unwrap_or("")
+            );
+        }
+        thread::sleep(Duration::from_millis(if count < 100 { 200 } else { 5000 }));
+        let room = 2 - count % 2;
+        a.send(3, &[room as u8, b'A']);
+        let own = a.get(3, "\"A\"");
+        assert_eq!(&own[..2], &[slot, room as u8]);
+        count += 1;
+    }
+    drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+#[ignore = "Requires Node and Playwright with Chromium"]
+fn browser_draft_switch() {
+    let (s, path) = temporary("web-ui");
+    let mut a = s.connect("owner");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    a.send(33, b"\x00\x01Test");
+    let link = String::from_utf8(a.get(33, "")).unwrap();
+    let result = Command::new("node")
+        .arg("tests/chat.cjs")
+        .env("WC_TEST_URL", format!("http://{}/#{}", s.addr, link))
+        .status()
+        .unwrap();
+    drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+    assert!(result.success());
+}

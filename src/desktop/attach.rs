@@ -211,7 +211,7 @@ impl App {
             .clicked()
             && self.picker.is_none()
         {
-            let to = self.dm;
+            let to = self.v.destination(self.dm);
             self.picker = Some(pick(ui.ctx().clone(), move || {
                 let files = rfd::FileDialog::new()
                     .set_title(t("Dateien senden"))
@@ -225,7 +225,8 @@ impl App {
             files.map(|f| f.path().to_owned()).collect()
         });
         if !dropped.is_empty() && ui.is_enabled() && self.dialog == Dialog::None {
-            self.session.act(Action::Files(dropped, self.dm));
+            self.session
+                .act(Action::Files(dropped, self.v.destination(self.dm)));
         }
     }
     /// The upload in progress, above the message field.

@@ -131,9 +131,14 @@ impl Source {
         Ok(())
     }
 }
-fn number(v: &str) -> Result<[u32; 3]> {
-    let parts: Vec<u32> = v.split('.').map(str::parse).collect::<Result<_, _>>()?;
-    parts.try_into().map_err(|_| anyhow::anyhow!("version"))
+fn number(v: &str) -> Result<semver::Version> {
+    Ok(semver::Version::parse(v)?)
+}
+#[test]
+fn candidate_updates_to_stable() -> Result<()> {
+    assert!(number("0.3.1")? < number("0.3.2-rc.1")?);
+    assert!(number("0.3.2-rc.1")? < number("0.3.2")?);
+    Ok(())
 }
 /// What has to be replaced: the program, or on macOS the whole package.
 fn installed() -> Result<PathBuf> {

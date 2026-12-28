@@ -130,6 +130,31 @@ const send = (...parts) => {
   for (const p of all) { m.set(p, at); at += p.length; }
   S.ws.send(m);
 };
+// Keep the recipient of a draft, chooser or pending file stable.
+let targetVersion = 0;
+function target(slot, force = false) {
+  if (!force && S.dm === slot) return;
+  targetVersion++;
+  S.dm = slot;
+  const input = $('.write textarea');
+  if (input) { input.value = ''; input.style.height = ''; }
+}
+// After a broken connection a message for the room may wait, one for a person may not.
+function resetRoom(lost = false) {
+  if (lost && !S.dm) targetVersion++; else target(0, true);
+  files.waiting.clear();
+  S.gains.clear(); S.whispers.clear(); S.speaking.clear();
+  S.source = 0; S.watching = false;
+}
+function chatSend(...parts) {
+  if (!S.ready || S.lost) return;
+  const uid = S.dm ? S.people.get(S.dm)?.uid : 0;
+  if (!Number.isSafeInteger(uid) || (S.dm && uid <= 0)) return;
+  if (!S.scoped) return send(...parts);
+  const bytes = new DataView(new ArrayBuffer(8));
+  bytes.setBigInt64(0, BigInt(uid));
+  send(40, S.room, new Uint8Array(bytes.buffer), ...parts);
+}
 const state = () => send(16, S.muted | S.deaf << 1 | S.away << 2);
 const myself = () => S.people.get(S.me) || { state: 0, rights: 0, name: S.name, uid: S.uid };
 const inCall = () => S.ready && S.room !== LOBBY;
@@ -166,6 +191,7 @@ function connect() {
     if (S.ready || S.back) {
       S.back ||= { room: S.room, muted: S.muted, since: Date.now() };
       if (Date.now() - S.back.since > 600000) { leave(t('Die Verbindung wurde getrennt.')); return; }
+      resetRoom(true); S.scoped = false;
       S.lost = true; S.ready = false; S.me = 0; S.people.clear();
       stopVideo(); stopCamera(); stopShare(); audio.stop();
       draw();
@@ -174,6 +200,7 @@ function connect() {
   };
 }
 function leave(why) {
+  resetRoom(); S.scoped = false;
   const ws = S.ws;
   S.ws = null;
   ws?.close();
@@ -196,7 +223,7 @@ function handle(kind, d) {
     case 4: post('room', d[0], u32(d.subarray(1)), { text: text(d.subarray(5)) }); break;
     case 5:
       S.people.delete(d[0]); S.speaking.delete(d[0]); audio.forget(d[0]); forget(d[0], CAM);
-      if (S.dm === d[0]) S.dm = 0;
+      if (S.dm === d[0]) target(0);
       draw(); break;
     case 8: {
       const s = said(text(d));
@@ -225,6 +252,7 @@ function handle(kind, d) {
     }
     case 26: { const m = find(d); if (m) { m.card = json(d.subarray(4)); drawChat(); } break; }
     case 27: { const m = find(d); if (m) { m.marks = json(d.subarray(4)); drawChat(); } break; }
+    case 40: S.scoped = true; break;
     case 32: {
       const newest = Math.max(0, ...S.chat.map(m => m.id));
       for (const [id, uid, name, at, text] of json(d)) if (id > newest) S.chat.push({ kind: 'room', id, uid, name, text, time: clock(at) });
@@ -247,6 +275,7 @@ function person(id, room, p) {
     S.me = id; S.ready = true; S.lost = false; S.tries = 0;
     const back = S.back; S.back = null;
     if (!back || back.room !== room) { S.chat = S.chat.filter(m => back && m.kind === 'sys'); S.muted = true; } else S.muted = back.muted;
+    if (S.room !== room) target(0, true);
     S.room = room;
     S.link = ''; history.replaceState(null, '', location.pathname);
     state(); send(21, 1);
@@ -254,6 +283,7 @@ function person(id, room, p) {
     page();
   }
   if (id === S.me && room !== S.room) {
+    resetRoom();
     S.room = room; S.people.clear(); S.speaking.clear(); S.gains.clear(); S.chat = []; S.dm = 0; S.transcript = 3; S.declined = false;
     stopVideo(); stopCamera(); stopShare(); S.source = 0; S.watching = false;
     if (room === LOBBY) { S.muted = true; audio.stop(); state(); } else audio.start().then(() => audio.clear());
@@ -262,6 +292,7 @@ function person(id, room, p) {
   if (room === S.room) {
     if (id !== S.me && !(p.state & CAMERA)) forget(id, CAM);
     if (id === S.me && !(p.state & CAMERA) && S.camera && S.people.get(id)?.state & CAMERA) stopCamera();
+    if (S.dm === id && S.people.get(id)?.uid !== p.uid) target(0);
     S.people.set(id, p);
     // Never film on the server's word.
     if (id === S.me && p.state & CAMERA && !S.camera) send(20, 0);
@@ -357,7 +388,7 @@ function drawChat(all) {
   const c = $('.chat');
   if (!c) return;
   if (!S.chat.length) {
-    c.replaceChildren(h('div.empty', {}, icon('chat'), h('h1', {}, t('Willkommen in der Runde')), h('span.dim', {}, t(inCall() ? 'Schreib dem Raum oder klicke links auf einen Namen für eine private Nachricht.' : 'Hier wird nur geschrieben. Zum Reden wähle einen Sprachraum.'))));
+    c.replaceChildren(h('div.empty', {}, icon('chat'), h('h1', {}, t('Willkommen in der Runde')), h('span.dim', {}, t(inCall() ? 'Für eine private Nachricht einen Namen auswählen.' : 'Hier wird nur geschrieben. Zum Reden wähle einen Sprachraum.'))));
     nodes.clear();
     return;
   }
@@ -387,10 +418,11 @@ const files = {
     for (const f of list) {
       if (!f.size) continue;
       const n = this.n = (this.n + 1) % 256;
+      if (this.waiting.has(n)) { toast(t('Bitte kurz warten.')); break; }
       this.waiting.set(n, f);
       const size = new DataView(new ArrayBuffer(8));
       size.setBigUint64(0, BigInt(f.size));
-      send(24, n, S.dm, new Uint8Array(size.buffer), f.name || 'Bild.png');
+      chatSend(24, n, S.dm, new Uint8Array(size.buffer), f.name || 'Bild.png');
     }
   },
   async allowed(n, token) {
@@ -699,21 +731,22 @@ function page() {
   const input = h('textarea', { rows: 1, maxlength: 2000, 'aria-label': t('Nachricht') });
   const write = () => {
     const s = input.value.trim();
-    if (!s) return;
+    if (!s || !S.ready || S.lost) return;
     if (enc.encode(s).length > 2000) { toast(t('Die Nachricht ist zu lang.')); return; }
-    if (S.dm) send(15, S.dm, s); else send(4, s);
+    if (S.dm) chatSend(15, S.dm, s); else chatSend(4, s);
     input.value = ''; input.style.height = ''; stick = true;
   };
   input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); write(); } };
   input.oninput = () => { input.style.height = ''; input.style.height = Math.min(140, input.scrollHeight + 2) + 'px'; };
   input.onpaste = e => { if (e.clipboardData.files.length) { e.preventDefault(); files.offer(e.clipboardData.files); } };
-  const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { files.offer([...pick.files]); pick.value = ''; } });
+  let picking;
+  const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { if (picking === targetVersion) files.offer([...pick.files]); else toast(t('Empfänger geändert. Versand abgebrochen.')); pick.value = ''; } });
   const chat = h('div.chat', { onscroll: () => { stick = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 60; } });
   const main = h('div.main', {},
     h('nav.side', {}, h('div.head', {}, h('img', { src: 'icon.png', alt: '' }), h('div', {}, h('b', {}, 'Wyrmchime'), h('span.dim', { id: 'rtt' }, ''))), h('div', { id: 'rooms' })),
     h('main.stage', {}, h('header.top', {}, h('button.icon.menu', { onclick: e => { e.stopPropagation(); main.classList.add('open'); }, 'aria-label': t('Sprachräume') }, icon('users')), h('h1', { id: 'title' })),
       h('div.notes'), h('div.videos'), chat, h('div', { id: 'to' }),
-      h('div.write', {}, pick, button('', 'clip', t('Dateien senden'), () => pick.click()), input, button('.gold', 'send', t('Senden'), write))),
+      h('div.write', {}, pick, button('', 'clip', t('Dateien senden'), () => { picking = targetVersion; pick.click(); }), input, button('.gold', 'send', t('Senden'), write))),
     h('footer.bar'));
   main.onclick = e => { if (!e.target.closest('.side')) main.classList.remove('open'); };
   main.ondragover = e => e.preventDefault();
@@ -729,7 +762,7 @@ function draw() {
   $('#title').textContent = roomName(S.room);
   $('.write textarea').placeholder = S.dm ? t('Private Nachricht') : t('Nachricht an {}', roomName(S.room));
   const to = S.people.get(S.dm);
-  $('#to').replaceChildren(...(to ? [h('div.to', {}, icon('lock'), `${t('Private Nachricht')} · ${to.name}`, button('.plain', 'x', t('Schließen'), () => { S.dm = 0; draw(); }))] : []));
+  $('#to').replaceChildren(...(to ? [h('div.to', {}, icon('lock'), `${t('Private Nachricht')} · ${to.name}`, button('.plain', 'x', t('Schließen'), () => { target(0); draw(); }))] : []));
   const old = $('#lost');
   if (S.lost && !old) document.body.append(h('div.over', { id: 'lost' }, h('div.box', {}, h('div.spin'), h('h2', {}, t('Verbindung verloren')), h('span.dim', {}, t('Wird automatisch wiederhergestellt …')), button('', 'x', t('Trennen'), () => leave(), true))));
   if (!S.lost) old?.remove();
@@ -766,7 +799,7 @@ function profile(id) {
   if (!p) return;
   const range = h('input', { type: 'range', min: 0, max: 2, step: 0.05, value: S.gains.get(id) ?? 1, oninput: () => audio.gain(id, +range.value), 'aria-label': t('Lautstärke') });
   const o = dialog('users', p.name, h('span.dim', {}, `#${p.uid}`), h('span', {}, t('Lautstärke')), range,
-    h('button', { onclick: () => { S.dm = id; o.remove(); $('.main').classList.remove('open'); draw(); $('.write textarea').focus(); } }, icon('lock'), t('Private Nachricht')));
+    h('button', { onclick: () => { target(id); o.remove(); $('.main').classList.remove('open'); draw(); $('.write textarea').focus(); } }, icon('lock'), t('Private Nachricht')));
 }
 async function settings() {
   const all = (await navigator.mediaDevices?.enumerateDevices().catch(() => []) || []).filter(d => d.kind === 'audioinput' && d.deviceId);

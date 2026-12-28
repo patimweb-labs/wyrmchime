@@ -211,7 +211,7 @@ impl App {
             line(
                 p,
                 left + vec2(0., 27.),
-                180.,
+                r.width() - 56.,
                 state,
                 FontId::proportional(12.),
                 color,
@@ -557,7 +557,7 @@ impl App {
             && room == self.v.room
             && entry(ui, icons::MESSAGE_CIRCLE, "Private Nachricht", look().text)
         {
-            self.dm = id;
+            self.target_chat(id);
             self.show_rooms = false;
             self.focus_chat = true;
         }
@@ -905,6 +905,20 @@ impl App {
                 look().red,
                 &server_text(&self.v.audio_error),
             );
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(btn(icons::REFRESH_CW, "Erneut versuchen", Tone::On))
+                    .clicked()
+                {
+                    self.session.act(Action::RetryAudio);
+                }
+                if ui
+                    .add(btn(icons::SETTINGS_2, "Einstellungen", Tone::Plain))
+                    .clicked()
+                {
+                    self.show(Dialog::Audio)
+                }
+            });
         }
         if self.v.whisper != 0 {
             let name = self.v.display(self.v.whisper);
@@ -1016,12 +1030,18 @@ impl App {
                 ui.add_space((h * 0.5 - 62.).max(4.));
                 let (r, _) = ui.allocate_exact_size(vec2(52., 52.), Sense::hover());
                 ui.painter().circle_filled(r.center(), 26., look().side);
-                symbol(ui.painter(), r.center(), icons::MESSAGE_CIRCLE, 24., look().gold);
+                symbol(
+                    ui.painter(),
+                    r.center(),
+                    icons::MESSAGE_CIRCLE,
+                    24.,
+                    look().gold,
+                );
                 ui.label(title("Willkommen in der Runde", 19.));
                 hint(
                     ui,
                     if self.in_call() {
-                        "Schreib dem Raum oder klicke links auf einen Namen für eine private Nachricht."
+                        "Für eine private Nachricht einen Namen auswählen."
                     } else {
                         "Hier wird nur geschrieben. Zum Reden wähle einen Sprachraum."
                     },
@@ -1101,7 +1121,7 @@ impl App {
                                 to => vec![15, to],
                             };
                             msg.extend(text.as_bytes());
-                            self.session.act(Action::Send(msg));
+                            self.send_chat(msg);
                             rolled = true;
                         }
                     });
@@ -1283,7 +1303,7 @@ impl App {
                         .add(icon_btn(icons::X, "Zurück zum Raumchat", Tone::Ghost))
                         .clicked()
                     {
-                        self.dm = 0
+                        self.target_chat(0)
                     }
                 });
             });
@@ -1294,7 +1314,11 @@ impl App {
                 let placeholder = if silent {
                     t("Der Chat ist für dich gesperrt").to_owned()
                 } else if self.dm == 0 {
-                    tf("Nachricht an {}", &[&self.room_name()])
+                    if ui.available_width() < 390. {
+                        t("Chat").to_owned()
+                    } else {
+                        tf("Nachricht an {}", &[&self.room_name()])
+                    }
                 } else {
                     t("Private Nachricht").to_owned()
                 };
@@ -1307,12 +1331,21 @@ impl App {
                 } else {
                     icons::LOCK
                 };
-                let resp = field(ui, "chat", icon, &mut self.draft, &placeholder, w, false);
+                let resp = field(
+                    ui,
+                    ("chat", self.draft_no),
+                    icon,
+                    &mut self.draft,
+                    &placeholder,
+                    w,
+                    false,
+                );
                 if self.focus_chat && self.dialog == Dialog::None {
                     self.focus_chat = false;
                     resp.request_focus();
                 }
-                let ready = !self.draft.trim().is_empty() && self.draft.trim().len() <= MAX;
+                let ready =
+                    !self.v.lost && !self.draft.trim().is_empty() && self.draft.trim().len() <= MAX;
                 let tone = if ready { Tone::Primary } else { Tone::Plain };
                 let click = ui
                     .add_enabled(ready, icon_btn(icons::SEND_HORIZONTAL, "Senden", tone))
@@ -1328,7 +1361,7 @@ impl App {
                         vec![15, self.dm]
                     };
                     msg.extend(self.draft.trim().as_bytes());
-                    self.session.act(Action::Send(msg));
+                    self.send_chat(msg);
                     self.draft.clear();
                     resp.request_focus();
                 }
@@ -1344,6 +1377,10 @@ impl App {
         }
     }
     fn audio_panel(&mut self, ui: &mut Ui) {
+        if self.calibration.active() {
+            self.wizard(ui);
+            return;
+        }
         if let Some(i) = segments(
             ui,
             &["Mikrofon", "Ausgabe", "Filter", "Allgemein"],
@@ -1357,6 +1394,16 @@ impl App {
         match self.tab {
             0 => {
                 device(ui, "Gerät", &self.v.devices.inputs, &mut s.input, DEFAULT);
+                if ui
+                    .add(
+                        btn(icons::MIC, "Mikrofon einrichten", Tone::On)
+                            .width(ui.available_width()),
+                    )
+                    .clicked()
+                {
+                    self.session.act(Action::Test(false));
+                    self.calibration.start();
+                }
                 ui.add_space(4.);
                 let v = format!("{:.0} %", s.gain * 100.);
                 slide(ui, "Verstärkung", v, Slider::new(&mut s.gain, 0.0..=3.0));
@@ -1595,7 +1642,11 @@ impl App {
     fn audio_dialog(&mut self, ctx: &Context) {
         self.recording(ctx);
         let mut save = false;
-        let max = (ctx.content_rect().height() - 210.).max(220.);
+        let max = if self.calibration.active() {
+            318.
+        } else {
+            (ctx.content_rect().height() - 210.).max(220.)
+        };
         let (close, ()) = modal(
             ctx,
             icons::SLIDERS_HORIZONTAL,
@@ -1613,6 +1664,9 @@ impl App {
                         look().red,
                         &server_text(&self.v.audio_error),
                     );
+                }
+                if self.calibration.active() {
+                    return;
                 }
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
@@ -1636,10 +1690,19 @@ impl App {
         );
         let next = self.next.take();
         if save || close || next.is_some() {
+            self.calibration = Default::default();
             if save {
-                self.save()
+                if let Err(err) = self.profile.save() {
+                    self.say(tf(
+                        "Einstellungen nicht gespeichert: {}",
+                        &[&err.to_string()],
+                    ));
+                    return;
+                }
+                self.before_audio = self.profile.settings.clone();
+                self.say(t("Gespeichert"))
             } else {
-                self.profile.settings = Profile::load().settings
+                self.profile.settings = self.before_audio.clone()
             }
             self.record_key(false);
             self.session.act(Action::Test(false));
@@ -2121,7 +2184,7 @@ impl App {
                             )
                             .clicked()
                         {
-                            self.dm = id;
+                            self.target_chat(id);
                             self.show_rooms = false;
                             self.focus_chat = true;
                             next = Dialog::None;
@@ -2228,6 +2291,7 @@ impl App {
         let ctx = ui.ctx().clone();
         match self.dialog {
             Dialog::None => (),
+            Dialog::Profiles => self.profiles_dialog(&ctx),
             Dialog::Audio => self.audio_dialog(&ctx),
             Dialog::Admin => self.admin_dialog(&ctx),
             Dialog::Person(id) => self.person_dialog(&ctx, id),
@@ -2242,7 +2306,9 @@ impl App {
         }
         self.react_popup(&ctx);
         self.effects(&ctx);
-        if self.v.ready && !self.toast.is_empty() {
+        if (self.v.ready || self.dialog != Dialog::None || self.toast == t("Gespeichert"))
+            && !self.toast.is_empty()
+        {
             if self.toast_at.elapsed() > Duration::from_secs(5) {
                 self.toast.clear();
                 return;
@@ -2260,7 +2326,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.set_max_width((ctx.content_rect().width() - 60.).min(440.));
                             ui.horizontal(|ui| {
-                                icon_label(ui, icons::INFO, 16., look().gold);
+                                if self.toast == t("Gespeichert") {
+                                    icon_label(ui, icons::CHECK, 16., look().mint)
+                                } else {
+                                    icon_label(ui, icons::INFO, 16., look().gold);
+                                }
                                 ui.add(Label::new(&self.toast).wrap());
                             });
                         });

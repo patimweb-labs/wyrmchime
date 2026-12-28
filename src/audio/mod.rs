@@ -1,6 +1,8 @@
 // Device callbacks only exchange bounded sample blocks. Network, codec, echo
 // cancellation and UI never block an audio callback.
 pub mod deck;
+/// Two seconds of post-filter, pre-gain levels, plus filter warmup.
+pub const MEASURE_BLOCKS: usize = 250;
 mod filter;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -244,6 +246,7 @@ pub struct Engine {
     pair: Option<Block>,
     hang: u8,
     pub level: f32,
+    measurement: Option<Vec<(f32, f32)>>,
     pub played: f32,
     pub speaking: bool,
     tone: usize,
@@ -321,6 +324,7 @@ impl Engine {
             pair: None,
             hang: 0,
             level: 0.,
+            measurement: None,
             played: 0.,
             speaking: false,
             tone: 0,
@@ -359,6 +363,12 @@ impl Engine {
             .unwrap()
             .packet(seq, d, Instant::now());
         Ok(())
+    }
+    pub fn begin_measurement(&mut self) {
+        self.measurement = Some(Vec::with_capacity(MEASURE_BLOCKS));
+    }
+    pub fn measurement(&self) -> &[(f32, f32)] {
+        self.measurement.as_deref().unwrap_or_default()
     }
     pub fn step(
         &mut self,
@@ -434,7 +444,7 @@ impl Engine {
                 f.render(&block)?
             }
         }
-        let music = play && self.deck.active();
+        let music = play && !testing && self.deck.active();
         if !active {
             if music {
                 self.speaking = false;
@@ -455,6 +465,16 @@ impl Engine {
             } else {
                 input
             };
+            if testing {
+                if let Some(samples) = &mut self.measurement {
+                    if samples.len() < MEASURE_BLOCKS {
+                        samples.push((
+                            rms(&filtered),
+                            filtered.iter().map(|x| x.abs()).fold(0., f32::max),
+                        ));
+                    }
+                }
+            }
             let block = filtered.map(|v| (v * self.settings.gain).clamp(-1., 1.));
             self.level = rms(&block).max(self.level * 0.85);
             if testing {
@@ -548,5 +568,53 @@ fn sequence_wrap_reordering_and_concealment() -> Result<()> {
         assert!(rms(&pcm) > 0.001);
     }
     assert_eq!(t.next, 3);
+    Ok(())
+}
+
+#[test]
+fn bursts_loss_and_jitter_recover() -> Result<()> {
+    for loss in [1, 5, 10, 20] {
+        let mut enc = encoder(32000, loss)?;
+        let mut track = Track::new()?;
+        let start = Instant::now();
+        let mut events = vec![];
+        for i in 0..400u16 {
+            let frame = std::array::from_fn::<_, 960, _>(|j| {
+                0.2 * ((j + 960 * i as usize) as f32 / 17.).sin()
+            });
+            let mut buf = [0; 400];
+            let n = enc.encode_float(&frame, &mut buf)?;
+            if i < 300 && (i * 37) % 100 < u16::from(loss) {
+                continue;
+            }
+            let delay = if (120..128).contains(&i) {
+                160
+            } else {
+                (i * 13) % 31
+            };
+            events.push((20 * i + delay, i, buf[..n].to_vec()));
+        }
+        events.sort_by_key(|e| e.0);
+        let mut events = events.into_iter().peekable();
+        let mut recovered = 0;
+        for ms in (0..8000).step_by(5) {
+            let now = start + Duration::from_millis(ms);
+            while events.peek().is_some_and(|e| u64::from(e.0) <= ms) {
+                let (_, i, bytes) = events.next().unwrap();
+                track.packet(i, &bytes, now);
+            }
+            if ms % 20 == 0 {
+                let decoded = track.render(now);
+                assert!(decoded.iter().all(|v| v.is_finite()));
+                if ms >= 6800 && rms(&decoded) > 0.001 {
+                    recovered += 1
+                }
+            }
+        }
+        assert!(
+            recovered >= 55,
+            "{loss}% loss, {recovered}/60 good final frames"
+        );
+    }
     Ok(())
 }

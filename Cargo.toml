@@ -1,10 +1,11 @@
 [package]
 name = "wyrmchime"
-version = "0.3.1"
+version = "0.3.2-rc.1"
 edition = "2021"
 description = "Selbst gehosteter Sprachchat für die Spielrunde"
 license = "GPL-3.0-only"
 [dependencies]
+semver={version="1",optional=true}
 quinn = {version="0.11", default-features=false, features=["runtime-tokio","rustls-aws-lc-rs"]}
 rustls = {version="0.23",default-features=false,features=["std","aws_lc_rs"]}
 rcgen = "0.13"
@@ -69,7 +70,7 @@ tungstenite="0.29"
 default=["desktop","transcript"]
 # Speech recognition on the server; the model is loaded on first start.
 transcript=["dep:sherpa-onnx","dep:opus"]
-desktop=["dep:libc","dep:windows","dep:objc2-video-toolbox","dep:objc2-core-media","dep:objc2-core-video","dep:objc2-core-foundation","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
+desktop=["dep:semver","dep:libc","dep:windows","dep:objc2-video-toolbox","dep:objc2-core-media","dep:objc2-core-video","dep:objc2-core-foundation","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
 
 # Audio, video and the person model are unusable without optimisation.
 [profile.dev.package."*"]

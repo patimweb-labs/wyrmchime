@@ -188,7 +188,7 @@ impl App {
         );
         if let Some(id) = sent {
             let m = [&[31, self.dm][..], id.as_bytes()].concat();
-            self.session.act(Action::Send(m));
+            self.send_chat(m);
             Popup::close_all(ui.ctx());
         }
     }

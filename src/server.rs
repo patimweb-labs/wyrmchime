@@ -783,6 +783,7 @@ impl Hub {
         if moved {
             self.send(id, vec![10, r]);
         }
+        self.send(id, vec![40]); // Supports destination-bound chat.
         self.presence(id, id);
         self.history(id, r);
         for (j, p) in self.peers.iter().enumerate() {
@@ -949,6 +950,41 @@ impl Hub {
         if p.controls > 15 {
             return;
         }
+        // The sender may have been moved or a slot recycled while the
+        // message was in flight. Validate the original destination first.
+        let (kind, d) = if kind == 40 {
+            if d.len() < 11 {
+                return;
+            }
+            let uid = i64::from_be_bytes(d[1..9].try_into().unwrap());
+            let payload = &d[10..];
+            let to = match d[9] {
+                4 => 0,
+                15 | 31 => payload[0],
+                24 if payload.len() > 10 => payload[1],
+                _ => return,
+            };
+            let valid = if to == 0 {
+                uid == 0
+            } else {
+                uid > 0
+                    && self
+                        .peers
+                        .get(to as usize)
+                        .is_some_and(|peer| peer.room == room && peer.person.uid == uid)
+            };
+            if room == 0 || room != d[0] || !valid {
+                if d[9] == 24 {
+                    self.send(id, vec![24, payload[0]]);
+                }
+                self.notice(id, "Empfänger geändert. Versand abgebrochen.");
+                return;
+            }
+            (d[9], payload)
+        } else {
+            (kind, d)
+        };
+        let p = &mut self.peers[id];
         match kind {
             3 if d.len() >= 2 => {
                 let Some(name) = valid_name(&d[1..]) else {

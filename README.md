@@ -17,6 +17,15 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Dort lassen sich für jedes Design auch eigene Mauszeiger als PNG oder CUR auswählen.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
+## 0.3.2-rc.1
+
+Dieser lokale Testkandidat enthält Serverprofile und einen Mikrofonassistenten. Der [Abnahmebericht](docs/ABNAHME.md) nennt die geprüften Plattformen und die noch offenen Tests.
+
+- Beim Wechsel zwischen privater Nachricht und Raumchat wird der aktuelle Entwurf verworfen. Bricht nur die Verbindung ab, bleibt ein Entwurf für den Raum stehen. Laufende und wartende Uploads des Desktopclients werden beim Raumwechsel abgebrochen. Die zusätzliche Prüfung von Raum und Empfänger auf dem Server setzt aktualisierte Clients und einen aktualisierten Server voraus. Ältere Clients können weiterhin beitreten.
+- Bei Gerätefehlern kannst du **Erneut versuchen** wählen oder in den Einstellungen ein anderes Gerät auswählen. Das Mikrofon bleibt nach dem erneuten Öffnen zunächst stumm.
+- Die Desktop-App merkt sich beim normalen Beenden Größe und Position des großen Fensters in `window.json`. Passt die Position nicht mehr auf den Bildschirm, öffnet sich das Fenster in der Mitte. Unter Wayland bestimmt die Fensterverwaltung die Position. Wenn eine gespeicherte Einladung fehlt, wähle sie über das Ordnersymbol neu aus.
+- In schmalen Dialogen ersetzt eine Auswahlliste zu lange Reiter. Bei inaktivem Fenster ohne Video oder Overlay wird seltener neu gezeichnet.
+
 ## Bauen
 
 Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. Beim ersten Bau lädt `sherpa-onnx-sys` seine fertige Laufzeit von GitHub. NASM ist freiwillig und macht die Videokodierung schneller.
@@ -95,6 +104,18 @@ Für Push-to-Talk nimmst du in den Einstellungen eine beliebige Taste oder Maust
 
 Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter Wayland nur über die Büroklammer). Links auf YouTube, Vimeo, Twitch und andere öffnen sich auf der jeweiligen Plattform. Eigene Hintergründe liegen in `~/.wyrmchime/hintergruende`.
 
+### Serverprofile und Mikrofonassistent
+
+Unter **Serverprofile** am Anmeldefenster speicherst du für jede Runde einen Namen und ein Symbol zusammen mit der aktuellen Serveradresse, dem Pfad zur Einladung, deinem Anzeigenamen und deinen Audioeinstellungen. Ein Klick auf einen Eintrag lädt die Werte. Erst **Verbinden** baut die Verbindung auf. Zum Aktualisieren gib denselben Profilnamen ein und wähle **Profil ersetzen**. Zum Löschen klicke auf den Papierkorb und bestätige mit dem Haken. Die Einladung bleibt auf dem Rechner.
+
+Die Profile liegen lokal in `settings.json`. Alle verwenden weiterhin denselben Geräteschlüssel. Ein Profilwechsel verändert keine Serverrechte. Um neue Audiowerte in einem bestehenden Profil zu behalten, ersetze es nach der Änderung.
+
+Unter **Einstellungen → Mikrofon → Mikrofon einrichten** wählst du zuerst das Eingabegerät aus. Miss 2,5 Sekunden lang die Umgebung in Ruhe. Starte die zweite Messung und sprich mit normaler Lautstärke. Während der Messung sendet die App kein Audio. In einem Gespräch bleibt das Mikrofon danach stumm, bis du es wieder einschaltest.
+
+**Werte einsetzen** zeigt die Empfehlung in den Reglern. Erst **Übernehmen** speichert sie. Bei Push-to-Talk bleibt die Sprachschwelle unverändert. Bei einem zu schwachen, übersteuerten oder kaum vom Hintergrund unterscheidbaren Signal kannst du die Messung wiederholen.
+
+![Mikrofon und Einrichtungsassistent](docs/audio.png)
+
 ### Für die Spielrunde
 
 - **Würfeln:** über den Würfelknopf oder im Chat, zum Beispiel `/w 2w20h1+5` (zwei Würfel, der höhere zählt, plus 5). `/r 2d20` geht auch. Der Server würfelt, ein Ergebnis lässt sich also nicht fälschen.
@@ -139,7 +160,7 @@ Dateien kommen über die Büroklammer oder durch Hineinziehen in den Chat (unter
 cargo audit
 ```
 
-Die Tests starten einen echten Server auf Loopback und prüfen unter anderem Rollen, Raumtrennung, Direktnachrichten, Freigaben, Sperren und einen vollen Raum. Drei weitere Tests brauchen eine künstliche Umgebung, der letzte auch Schreibrechte auf `/dev/uinput`:
+Die Tests starten einen echten Server auf Loopback und prüfen unter anderem Rollen, Raumtrennung, Direktnachrichten, Freigaben, Sperren und einen vollen Raum. Die folgenden drei Tests benötigen eine passende Umgebung. Der letzte braucht Schreibrechte auf `/dev/uinput`. Weitere Sondertests stehen im [Abnahmebericht](docs/ABNAHME.md).
 
 ```bash
 xvfb-run -a env -u WAYLAND_DISPLAY ./build.sh test --lib virtual_display -- --ignored
@@ -169,7 +190,7 @@ SDL_AUDIODRIVER=disk ./build.sh test --test devices -- --ignored
 
 Die Oberfläche passt sich an: Unter 860 px Breite wechselt sie in ein einspaltiges Layout, ab 360 px ist sie nutzbar.
 
-Noch offen: mobile Apps, automatische Wiederverbindung, IPv6, Hardware-Kodierung für Video und signierte Pakete.
+Automatische Wiederverbindung ist in der Desktop-App und im Web-Client vorhanden. Native Apps für iOS und Android sowie Hardware-Kodierung unter Linux stehen noch aus. Die Pakete für Windows und macOS haben noch kein Herausgeber-Zertifikat, das System kann beim ersten Start deshalb warnen.
 
 ## Fremde Bestandteile
 

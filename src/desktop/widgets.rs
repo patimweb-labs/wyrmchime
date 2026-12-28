@@ -286,7 +286,7 @@ impl Widget for Btn<'_> {
 /// Text field with leading icon and a visible focus border.
 pub fn field(
     ui: &mut Ui,
-    id: &str,
+    id: impl std::hash::Hash + std::fmt::Debug,
     icon: &str,
     value: &mut String,
     placeholder: &str,
@@ -362,6 +362,31 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 }
 /// Equal segments. Returns the index that was clicked.
 pub fn segments(ui: &mut Ui, labels: &[&str], selected: Option<usize>) -> Option<usize> {
+    if labels.len() > 1
+        && labels.iter().any(|label| {
+            ui.painter()
+                .layout_no_wrap(t(label).into(), bold(13.), look().text)
+                .size()
+                .x
+                + 10.
+                > ui.available_width() / labels.len() as f32
+        })
+    {
+        let mut hit = None;
+        choice(
+            ui,
+            labels[0],
+            selected.and_then(|i| labels.get(i)).map_or("", |s| t(s)),
+            |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if ui.selectable_label(selected == Some(i), t(label)).clicked() {
+                        hit = Some(i)
+                    }
+                }
+            },
+        );
+        return hit;
+    }
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
     ui.painter().rect_filled(rect, round(9), look().bg);
     let w = (rect.width() - 6.) / labels.len().max(1) as f32;
@@ -388,6 +413,9 @@ pub fn segments(ui: &mut Ui, labels: &[&str], selected: Option<usize>) -> Option
         let g = ui
             .painter()
             .layout_no_wrap(label.into(), font.clone(), color);
+        if g.size().x > r.width() - 8. {
+            resp.clone().on_hover_text(label);
+        }
         let w = g.size().x.min(r.width() - 8.);
         let at = r.center() - vec2(w / 2., 0.);
         line(ui.painter(), at, r.width() - 8., label, font, color);
