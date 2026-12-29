@@ -56,8 +56,9 @@ jobs:
           # Nur die statische Fassung, sonst fehlt sie später auf anderen Rechnern.
           rm "$RUNNER_TEMP"/opus/lib/*.dylib
           lipo -archs "$RUNNER_TEMP/opus/lib/libopus.a" | grep -x arm64
-          echo "OPUS_LIB_DIR=$RUNNER_TEMP/opus/lib" >> "$GITHUB_ENV"
+          echo "OPUS_LIB_DIR=$RUNNER_TEMP/opus" >> "$GITHUB_ENV"
           echo "OPUS_STATIC=1" >> "$GITHUB_ENV"
+          echo "OPUS_NO_PKG=1" >> "$GITHUB_ENV"
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
       - if: runner.os == 'Windows'
