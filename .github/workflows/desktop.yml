@@ -31,7 +31,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-24.04, name: Linux-x86_64 }
-          - { os: macos-15, name: macOS-Apple }
+          # Apple-Chips hat GitHub oft nicht frei. Der Intel-Mac baut mit,
+          # die Tests laufen dort nur für Intel.
+          - { os: macos-15-intel, name: macOS-Apple, target: aarch64-apple-darwin }
           - { os: macos-15-intel, name: macOS-Intel }
           - { os: windows-2025, name: Windows-x86_64 }
     runs-on: ${{ matrix.os }}
@@ -45,15 +47,37 @@ jobs:
           sudo apt-get install -y libsdl2-dev libopus-dev xvfb xauth gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-x gstreamer1.0-plugins-base
       - if: runner.os == 'macOS'
         run: brew install opus pkg-config
+      - if: matrix.target
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
+          brew fetch --bottle-tag=arm64_sequoia opus
+          mkdir "$RUNNER_TEMP/opus"
+          tar xzf "$(brew --cache --bottle-tag=arm64_sequoia opus)" -C "$RUNNER_TEMP/opus" --strip-components 2
+          # Nur die statische Fassung, sonst fehlt sie später auf anderen Rechnern.
+          rm "$RUNNER_TEMP"/opus/lib/*.dylib
+          lipo -archs "$RUNNER_TEMP/opus/lib/libopus.a" | grep -x arm64
+          echo "OPUS_LIB_DIR=$RUNNER_TEMP/opus/lib" >> "$GITHUB_ENV"
+          echo "OPUS_STATIC=1" >> "$GITHUB_ENV"
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
       - if: runner.os == 'Windows'
         uses: ilammy/setup-nasm@v1
       - run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - if: ${{ !matrix.target }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - if: ${{ !matrix.target }}
+        run: cargo test --locked
+      - if: ${{ !matrix.target }}
+        run: cargo build --release --locked
+      - if: matrix.target
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir -p target/release
+          cp target/${{ matrix.target }}/release/wyrmchime target/release/
+          lipo -archs target/release/wyrmchime | grep -x arm64
+          # Nur Bibliotheken, die jeder Mac mitbringt.
+          ! otool -L target/release/wyrmchime | tail -n +2 | grep -vE '^\s+(/usr/lib|/System)/'
       - if: runner.os == 'Linux'
         run: |
           xvfb-run -a cargo test --locked --lib virtual_display -- --ignored
