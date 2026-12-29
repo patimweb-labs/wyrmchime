@@ -1328,7 +1328,81 @@ fn browser_features() {
     };
     drop((a, s));
     let _ = std::fs::remove_dir_all(path);
-    assert!(result.success() && promoted && heard > 0);
+    assert!(
+        result.success() && promoted && heard > 0,
+        "{result} {promoted} {heard}"
+    );
+}
+#[test]
+#[ignore = "Requires Node and Playwright with Chromium"]
+fn browser_meets_the_app() {
+    let (s, path) = with_page("web-meets");
+    let mut a = s.connect("owner");
+    a.get(3, "Mira");
+    a.send(6, s.code.as_ref().unwrap().as_bytes());
+    a.get(8, "Inhaber");
+    a.send(33, b"\x00\x01Test");
+    let link = String::from_utf8(a.get(33, "")).unwrap();
+    drop(a);
+    let device = wyrmchime::net::identity::device(Some(path.join("m"))).unwrap();
+    let mut m = Member::new(&s, "m", "");
+    let mut child = Command::new("node")
+        .arg("tests/meet.cjs")
+        .env("WC_TEST_URL", format!("http://{}/#{link}", s.addr))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut greeted, mut seq) = (None::<Instant>, 0u16);
+    let status = loop {
+        m.step(&device);
+        let other = m.people.iter().find(|p| *p.1 != m.uid);
+        let other = other.map(|(slot, uid)| (*slot, *uid));
+        let met = other.filter(|o| m.keys.number(o.1).is_some());
+        if let (None, Some(to), true) = (greeted, met, m.keys.ready()) {
+            // A direct message needs a package of the other one first.
+            if let Ok(d) = m.keys.say(
+                Payload::Text {
+                    text: "Nur für dich".into(),
+                },
+                Some(to),
+                millis(),
+            ) {
+                m.peer.0.send(1, d);
+                m.say(None, "Hallo aus der App");
+                greeted = Some(Instant::now());
+            }
+        }
+        if greeted.is_some() && met.is_some() {
+            let about = [1, (seq >> 8) as u8, seq as u8];
+            // An Opus packet of silence.
+            if let Some(v) = m.keys.voice.seal(&about, &[0xf8, 0xff, 0xfe]) {
+                m.peer.send(2, &[&about[..], &v].concat());
+            }
+            seq = seq.wrapping_add(1);
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    use std::io::Read;
+    child.stdout.unwrap().read_to_string(&mut out).unwrap();
+    assert!(status.success(), "{:?}", m.texts());
+    let number = out.lines().find_map(|l| l.strip_prefix("NUMBER ")).unwrap();
+    let browser = (m.news.iter()).find_map(|e| match e {
+        Event::Message {
+            uid,
+            what: Payload::Text { text },
+            ..
+        } if text == "Hallo aus dem Browser" => Some(*uid),
+        _ => None,
+    });
+    assert_eq!(m.keys.number(browser.unwrap()).as_deref(), Some(number));
+    assert!(m.texts().iter().any(|t| t == "Geheim zurück"));
+    assert!(m.voices.len() > 10, "{}", m.voices.len());
+    drop((m, s));
+    let _ = std::fs::remove_dir_all(path);
 }
 /// The home server is built from a list of files. Whatever the page needs has
 /// to be on all of them.
@@ -1349,5 +1423,6 @@ fn the_server_image_gets_every_file_of_the_page() {
         for n in &needed {
             assert!(list.contains(n.as_str()), "{n} is missing in {name}");
         }
+        assert!(list.contains("crates"), "crates is missing in {name}");
     }
 }

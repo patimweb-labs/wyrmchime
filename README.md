@@ -27,6 +27,15 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 
 **Updates** meldet die App selbst. Ein Klick auf „Jetzt aktualisieren“ lädt die neue Version, prüft ihre Signatur und installiert sie. Wer Wyrmchime schon hat, muss nichts neu installieren.
 
+## 0.6.0
+
+- **Ende-zu-Ende-Verschlüsselung** für alles, was gesagt, geschrieben, gezeigt und geschickt wird, in der App und im Browser. Der Server leitet nur weiter. Einzelheiten und Grenzen stehen unter [Sicherheit](#sicherheit).
+- **Alle müssen aktualisieren:** Ältere Versionen und der neue Server verstehen sich nicht. Die App meldet das Update selbst.
+- **Sicherheitsnummer:** ein Klick auf einen Namen zeigt sie zum Vergleichen.
+- **Mitschrift:** Wer zustimmt, gibt dem Server für diese Zeit den Schlüssel der eigenen Stimme. Die App sagt das vorher deutlich.
+- **Linkvorschauen** sind jetzt anfangs aus, weil der Server dafür den Link sehen muss. Einschalten lassen sie sich in den Einstellungen.
+- Ältere Nachrichten kann nur lesen, wer damals mit demselben Gerät dabei war.
+
 ## 0.5.0
 
 - **Installer:** Setup für Windows ohne Administratorrechte, DMG für macOS, DEB und RPM für Linux.
@@ -36,7 +45,7 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 
 Neu sind Serverprofile, ein Mikrofonassistent und ein Web-Client, der fast alles kann, was die App kann. Der [Abnahmebericht](docs/ABNAHME.md) nennt die geprüften Plattformen und die noch offenen Tests.
 
-- Beim Wechsel zwischen privater Nachricht und Raumchat wird der aktuelle Entwurf verworfen. Bricht nur die Verbindung ab, bleibt ein Entwurf für den Raum stehen. Laufende und wartende Uploads des Desktopclients werden beim Raumwechsel abgebrochen. Die zusätzliche Prüfung von Raum und Empfänger auf dem Server setzt aktualisierte Clients und einen aktualisierten Server voraus. Ältere Clients können weiterhin beitreten.
+- Beim Wechsel zwischen privater Nachricht und Raumchat wird der aktuelle Entwurf verworfen. Bricht nur die Verbindung ab, bleibt ein Entwurf für den Raum stehen. Laufende und wartende Uploads des Desktopclients werden beim Raumwechsel abgebrochen. Die zusätzliche Prüfung von Raum und Empfänger auf dem Server setzt aktualisierte Clients und einen aktualisierten Server voraus. Clients vor Version 0.6 können nicht mehr beitreten, weil sie nicht verschlüsseln.
 - Eine Nachricht, die der Server vor einem Verbindungsabbruch nicht bestätigt hat, erscheint als **Nicht angekommen** und lässt sich erneut senden oder verwerfen. Von selbst wird nichts wiederholt. Der Web-Client bemerkt einen stummen Server jetzt nach etwa 15 Sekunden.
 - Bei Gerätefehlern kannst du **Erneut versuchen** wählen oder in den Einstellungen ein anderes Gerät auswählen. Das Mikrofon bleibt nach dem erneuten Öffnen zunächst stumm.
 - Die Desktop-App merkt sich beim normalen Beenden Größe und Position des großen Fensters in `window.json`. Passt die Position nicht mehr auf den Bildschirm, öffnet sich das Fenster in der Mitte. Unter Wayland bestimmt die Fensterverwaltung die Position. Wenn eine gespeicherte Einladung fehlt, wähle sie über das Ordnersymbol neu aus.
@@ -151,6 +160,9 @@ Unter **Einstellungen → Mikrofon → Mikrofon einrichten** wählst du zuerst d
 
 **Was geschützt ist**
 
+- **Ende-zu-Ende verschlüsselt** sind Chat, Direktnachrichten, Reaktionen, Sprache, Flüstern, Kamera, Bildschirm und Dateien, in der App und im Browser. Der Server leitet nur weiter, was er nicht lesen kann, auch der gespeicherte Verlauf liegt dort verschlüsselt.
+- Jeder Raum ist eine Gruppe nach MLS (RFC 9420). Der Schlüsselaustausch verbindet X25519 mit ML-KEM-768 (X-Wing) und hält damit auch künftigen Quantencomputern stand. Die Schlüssel erneuern sich, sobald jemand kommt oder geht, und zwischendurch von selbst. Wer neu dazukommt, kann Älteres nicht lesen.
+- **Sicherheitsnummer:** Ein Klick auf einen Namen zeigt sie. Stimmt sie bei beiden überein, sitzt niemand dazwischen, auch nicht der Server. Meldet sich eine bekannte Person plötzlich mit einem anderen Gerät, warnt die App.
 - QUIC mit TLS 1.3 und verpflichtendem hybriden Schlüsselaustausch X25519MLKEM768. Der Client vertraut nur dem Zertifikat aus der Einladung.
 - Zugang braucht den 32-Byte-Schlüssel der Einladung. Jedes Gerät weist sich mit einem Ed25519-Schlüssel aus, dessen Signatur an die jeweilige TLS-Verbindung gebunden ist.
 - Rechte prüft allein der Server. Niemand kann Personen mit gleicher oder höherer Rolle verwalten.
@@ -164,11 +176,16 @@ Unter **Einstellungen → Mikrofon → Mikrofon einrichten** wählst du zuerst d
 
 **Was nicht geschützt ist**
 
-- Es gibt keine Ende-zu-Ende-Verschlüsselung. Wer den Server betreibt, kann Sprache, Bilder, Dateien und auch Direktnachrichten mitlesen.
+- **Die Mitschrift** hört unverschlüsselt mit. Wer ihr zustimmt, gibt dem Server für diese Zeit den Schlüssel der eigenen Stimme. Alle anderen Stimmen, Chat und Bilder bleiben zu.
+- **Browser** bekommen ihr Programm vom Server. Wer ihn betreibt, könnte eine veränderte Seite ausliefern. Deshalb steht „Browser“ neben diesen Namen. Für Vertrauliches ist die App besser.
+- **Der Server sieht weiterhin**, wer wann mit wem in welchem Raum ist, Namen, Rollen, Größe und Zeitpunkt von Nachrichten, wem eine Direktnachricht gilt, sowie Würfe, GIF-Suchen, Effekte und Links, für die du die Vorschau eingeschaltet hast.
+- Ohne verglichene Sicherheitsnummer vertraust du dem Server, dass er beim ersten Treffen die richtigen Schlüssel weitergibt.
+- Gebaut ist das auf geprüften Bausteinen (OpenMLS, libcrux). Wyrmchime selbst hat noch niemand Unabhängiges geprüft.
+- Nachrichten von vor Version 0.6 liegen unverschlüsselt auf dem Server, bis sie ablaufen. Sie tragen ein Auge.
 - Der Web-Client ist nur so vertraulich wie das HTTPS des Proxys davor. Der hybride Schlüsselaustausch gilt nur für die App.
-- Tägliche Sicherungen liegen unverschlüsselt neben den Originalen.
+- Tägliche Sicherungen liegen neben den Originalen. Nachrichten darin sind verschlüsselt, Namen, Rollen und der Serverschlüssel nicht.
 - Dateien werden nicht auf Schadsoftware geprüft.
-- Nachrichten an einen Raum stehen unverschlüsselt in der Datenbank des Servers, bis sie ablaufen oder der Raum gelöscht wird.
+- Der verschlüsselte Verlauf eines Raums bleibt auf dem Server, bis er abläuft oder der Raum gelöscht wird. Lesen kann ihn nur, wer damals dabei war, und nur auf demselben Gerät.
 - Die Mitschrift bleibt im Arbeitsspeicher des Servers, aber alle im Raum können sie bei sich speichern.
 - Anzeigenamen sind frei wählbar. Im Zweifel zählt die Nutzer-ID.
 - Eine Sperre gilt für die Geräteidentität. Wer die Einladung noch hat, kann mit einem neuen Schlüssel als Gast wiederkommen. Für einen harten Schnitt den Server mit neuem Dateinamen starten und neu einladen. Rollen und Räume beginnen dann von vorn.

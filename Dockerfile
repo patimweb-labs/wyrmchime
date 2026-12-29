@@ -7,6 +7,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates crates
 # Erst nur die Abhängigkeiten: Diese Schicht bleibt, solange Cargo.lock bleibt.
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
  && cargo build --release --no-default-features --features transcript --locked \

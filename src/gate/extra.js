@@ -1,7 +1,8 @@
 // What a round needs beyond talking and writing: dice, emoji, effects, sounds,
 // whispering, the transcript, rights and rooms, settings. The server checks
 // every order again, so nothing here decides what somebody may do.
-import { S, $, h, t, icon, button, dialog, toast, send, state, store, hex, enc, inCall, myself, draw, face, chatSend, say, audio, go, roomName, target, loaded, phone, V, cameraWish, changeVideo, toggleCamera, toggleShare, LOBBY, MUTE, SILENT, NO_VIDEO, AGREES } from './app.js';
+import { S, $, h, t, icon, button, dialog, toast, send, state, store, hex, enc, inCall, myself, draw, face, say, HEARS, audio, go, roomName, target, loaded, phone, V, cameraWish, changeVideo, toggleCamera, toggleShare, LOBBY, MUTE, SILENT, NO_VIDEO, AGREES } from './app.js';
+import { K, agree, beginWhisper, check, number } from './sealed.js';
 const NO_GAME = 64, NO_COUNCIL = 128, SCRIBES = 512;
 const rank = p => (p?.rights || 0) & 7;
 const ROLES = () => [t('Gast'), t('Mitglied'), t('Moderator'), t('Admin'), t('Inhaber')];
@@ -125,7 +126,7 @@ export function gifsFound(all) {
   list.replaceChildren(...all.map(g => {
     const img = h('img', { alt: 'GIF' });
     loaded({ token: hex(g.picture.token) }, 'image/gif').then(u => { img.src = u; }, () => img.remove());
-    return h('button', { type: 'button', onclick: () => { chatSend(31, S.dm, g.id); closePopup(); } }, img);
+    return h('button', { type: 'button', onclick: () => { K.gifs.push({ slot: S.dm, uid: S.dm ? S.people.get(S.dm)?.uid : 0, room: S.room }); send(31, 0, g.id); closePopup(); } }, img);
   }));
   if (!all.length) list.append(hint(t('Nichts gefunden.')));
 }
@@ -244,7 +245,9 @@ export function diceMenu(anchor) {
 /// Packets already encoded were meant for somebody else, so they are dropped.
 export function whisper(id) {
   if (S.whisper === id) return;
+  // Quiet until it is certain that only this person hears it.
   S.whisper = id;
+  if (id && !beginWhisper(id)) { endWhisper(); return; }
   audio.renew();
   draw();
 }
@@ -268,18 +271,31 @@ function findPerson(id) {
 export function relocate(id, uid, room) {
   if (id === S.me) go(room); else order('raum' + room, uid);
 }
+/// Whether it is really this person, and nobody in between.
+function safety(uid, me) {
+  const w = K.who.get(uid);
+  if (!w) return [];
+  if (w.trust === 'outside') return [hint(t('Noch ohne Schlüssel, liest nicht mit.'))];
+  const good = w.trust === 'checked';
+  const state = good ? t('Geprüft') : w.trust === 'changed' ? t('Achtung: Das ist ein anderes Gerät als bisher.') : t('Noch nicht geprüft');
+  return [h('b' + (w.trust === 'changed' ? '.red' : ''), {}, icon(good ? 'checked' : w.trust === 'changed' ? 'alert' : 'shield'), ` ${t('Sicherheitsnummer')} · ${state}`), h('div.number', {}, number(uid) || ''),
+    hint(t('Vergleicht die Nummer über einen anderen Weg, am besten persönlich. Ist sie bei beiden gleich, liest niemand mit.')),
+    hint(t('Im Browser: Der Schutz vor dem Serverbetreiber ist schwächer, weil er die Seite selbst ausliefert.')),
+    wide(good ? '' : '.on', 'checked', good ? t('Prüfung zurücknehmen') : t('Als geprüft markieren'), () => { check(uid, !good); me.again(); })];
+}
 export function profile(id) {
   const uid = findPerson(id)?.[1].uid;
   if (!uid) return;
   let sure = false;
   // Slots are given away again: only as long as it is the same person.
   const now = () => { const f = findPerson(id); return f && f[1].uid === uid ? f : null; };
-  panel('user', now()[1].name, () => { const f = now(); return f && [f[0], f[1].rights, f[1].name, S.whisper, rank(myself()), sure, S.gains.get(id) === 0]; }, me => {
+  panel('user', now()[1].name, () => { const f = now(); return f && [f[0], f[1].rights, f[1].name, S.whisper, rank(myself()), sure, JSON.stringify(K.who.get(uid)), S.gains.get(id) === 0]; }, me => {
     const f = now();
     if (!f) return;
     const [room, p] = f, out = [hint(`${ROLES()[rank(p)]} · ${t('Nutzer')} #${uid}`)];
     if (id === S.me) return [...out, hint(t('Nenne einem Admin deine Nutzer-ID, damit er dir Rechte geben kann.')), wide('', 'shield', t('Rechte und Räume'), admin)];
     if (room === S.room) {
+      out.push(...safety(uid, me));
       out.push(slide(t('Lautstärke bei dir'), S.gains.get(id) ?? 1, 0, 2, 0.05, percent, v => audio.gain(id, v)),
         tick(t('Nur für mich stummschalten'), S.gains.get(id) === 0, on => { audio.gain(id, on ? 0 : 1); me.again(); }));
       if (inCall()) out.push(wide(S.whisper === id ? '.on' : '', 'ear', S.whisper === id ? t('Nicht mehr flüstern') : t('Flüstern'), () => { whisper(S.whisper === id ? 0 : id); me.close(); }));
@@ -394,10 +410,10 @@ export function drawTranscript() {
   tab.title = show ? t('Chat wieder zeigen') : t('Mitschrift');
   if (!show) return;
   const on = S.transcript === 1, may = rank(myself()) >= 3 || myself().rights & SCRIBES, some = S.lines.length > 0;
-  const begin = label => { const b = button('.gold', 'captions', label, () => send(22, 1), true); b.disabled = !may; if (!may) b.title = t('Die Mitschrift dürfen nur Admins starten und beenden, oder wem sie es erlauben.'); return b; };
+  const begin = label => { const b = button('.gold', 'captions', label, () => { K.starter = true; send(22, 1); }, true); b.disabled = !may; if (!may) b.title = t('Die Mitschrift dürfen nur Admins starten und beenden, oder wem sie es erlauben.'); return b; };
   if (!on && !some) {
     box.replaceChildren(h('div.empty', {}, icon('captions'), h('h1', {}, t('Mitschrift')), S.transcript === 2 ? [hint(t('Der Server lädt gerade das Sprachmodell. Das passiert nur einmal.')), h('div.spin')]
-      : [hint(t('Der Server schreibt mit, wer was sagt: jede Stimme einzeln, mit Namen und Uhrzeit. Nur wer zustimmt, wird mitgeschrieben. Nichts davon wird auf dem Server gespeichert.')), begin(t('Mitschrift starten'))]));
+      : [hint(t('Der Server schreibt mit, wer was sagt: jede Stimme einzeln, mit Namen und Uhrzeit. Nur wer zustimmt, wird mitgeschrieben. Nichts davon wird auf dem Server gespeichert.')), hint(t(HEARS)), begin(t('Mitschrift starten'))]));
     return;
   }
   const old = $('.lines', box), low = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 60, at = old?.scrollTop;
@@ -414,7 +430,7 @@ export function drawTranscript() {
     return h('div.msg' + (first ? '.first' : ''), {}, first ? face(l[1], l[0]) : h('span'), first ? h('div', {}, h('span.who', {}, l[1]), hint(`  #${l[0]} · ${spoken(l[2])}`)) : h('span'), h('div.body', {}, l[3]));
   }) : hint(t('Sobald jemand spricht, erscheint hier der Text.')));
   box.replaceChildren(h('div.row', {}, h('b' + (on ? '.red' : '.dim'), {}, on ? t('Läuft') : t('Beendet')), h('span.space'), take, save, on ? stop : begin(t('Neu starten'))),
-    on ? tick(t('Meine Stimme mitschreiben'), !!(myself().state & AGREES), v => { S.declined = !v; send(23, v ? 1 : 0); }) : '', lines);
+    on ? tick(t('Meine Stimme mitschreiben'), !!(myself().state & AGREES), v => { S.declined = !v; agree(v); }) : '', on ? hint(t(HEARS)) : '', lines);
   lines.scrollTop = low ? lines.scrollHeight : at;
 }
 
@@ -536,6 +552,7 @@ export async function settings(first = 0) {
     hint(t('Design')), h('div.two', {}, LOOKS().map(([id, name]) => h('button.look' + (store.get('look', '') === id ? '.chosen' : ''), { type: 'button', 'data-look': id || 'wyrm', onclick: () => { store.set('look', id); dress(); me.again(); } }, h('b', {}, name), h('i.a'), h('i.b')))),
     hint(t('Sprache')), choice(t('Sprache'), LANGUAGES.map(([id, name]) => [id, name || t('Wie das System')]), store.get('lang', ''), async v => { store.set('lang', v); me.close(); await S.translate(); settings(3); }),
     tick(t('Effekte im Fenster zeigen'), store.get('effects', true), on => store.set('effects', on)),
+    tick(t('Vorschau für meine Links (der Server sieht den Link)'), store.get('previews', false), on => store.set('previews', on)),
     window.Notification && phone.worker ? tick(t('Neue Nachrichten melden'), store.get('notify', false), async on => { if (!await phone.notify(on)) me.again(); }) : null,
     S.ready ? wide('', 'video', t('Kamera'), () => { me.close(); cameraDialog(); }) : null, h('div', { id: 'install' }, phone.button()),
   ]];

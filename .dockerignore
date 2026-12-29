@@ -1,5 +1,7 @@
 **
 !Dockerfile
+!crates/
+!crates/**
 !src/
 !src/**/*.rs
 !src/*.rs

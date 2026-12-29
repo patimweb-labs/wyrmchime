@@ -1,5 +1,6 @@
 // Browser client. Speaks the same messages as the app, over one WebSocket.
 import { emojiMenu, diceMenu, reactMenu, jumbo, effect, gifsFound, endWhisper, whisper, relocate, profile, admin, newRoom, drawTranscript, deck, sounds, dress, settings, cameraDialog, shareDialog, hold, keyName, refresh } from './extra.js';
+import { K, prepare, take, drop, arm, settle, gathered, sealed, rolled, write, react, found, sealedSize, sealFile, openFile, delivered, voice, hear, sealPicture, openPicture, transcribing, agree } from './sealed.js';
 const LOBBY = 33, SCREEN = 0, CAM = 1;
 const CAMERA = 8, RECEIVES = 16, AGREES = 32, NO_VIDEO = 256, SILENT = 16, MUTE = 8;
 const $ = (s, r = document) => r.querySelector(s);
@@ -26,7 +27,7 @@ function h(tag, attrs, ...kids) {
 }
 const ICONS = {
   ban: 'e051', beer: 'e2cf', check: 'e06c', alert: 'e077', cup: 'e096', crown: 'e1d6', door: 'e3d6', load: 'e0b2', eye: 'e0ba', eyeoff: 'e0bb',
-  deaf: 'e629', ears: 'e0f1', info: 'e0f9', hall: 'e23a', lock: 'e10b', enter: 'e10d', leave: 'e10e', big: 'e113', chat: 'e116', mic: 'e118', micoff: 'e119',
+  deaf: 'e629', ears: 'e0f1', checked: 'e1ff', info: 'e0f9', hall: 'e23a', lock: 'e10b', enter: 'e10d', leave: 'e10e', big: 'e113', chat: 'e116', mic: 'e118', micoff: 'e119',
   share: 'e422', shareoff: 'e1dc', clip: 'e12d', send: 'e4f2', sliders: 'e29a', shield: 'e158', swords: 'e2b4', users: 'e1a4', video: 'e1a5', videooff: 'e1a6', x: 'e1b2', captions: 'e3a4', dices: 'e2c5',
   ear: 'e382', copy: 'e09e', trash: 'e18e', plus: 'e13d', ticket: 'e20f', save: 'e14d', play: 'e13c', stop: 'e167', radio: 'e142', refresh: 'e145', smile: 'e164', smileplus: 'e301', music: 'e122', user: 'e19f',
 };
@@ -60,18 +61,24 @@ function base() {
   });
 }
 async function identity() {
-  const db = await base();
-  const run = (mode, f) => new Promise((ok, bad) => {
-    const r = f(db.transaction('keys', mode).objectStore('keys'));
-    r.onsuccess = () => ok(r.result);
-    r.onerror = () => bad(r.error);
-  });
+  const run = await vault();
   let pair = await run('readonly', s => s.get('device'));
   if (!pair) {
     pair = await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify']);
     await run('readwrite', s => s.put(pair, 'device'));
   }
   return pair;
+}
+/// What this browser knows about the devices of the others, and older keys.
+const remember = async () => (await vault())('readonly', s => s.get('memory'));
+const keep = async m => (await vault())('readwrite', s => s.put(m, 'memory'));
+async function vault() {
+  const db = await base();
+  return (mode, f) => new Promise((ok, bad) => {
+    const r = f(db.transaction('keys', mode).objectStore('keys'));
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => bad(r.error);
+  });
 }
 // ---- As an app on the phone
 const phone = {
@@ -124,7 +131,7 @@ export const S = {
   muted: true, deaf: false, away: false, speaking: new Map(), whispers: new Map(), gains: new Map(), source: 0, viewers: 0, watching: false,
   camera: false, sharing: false, transcript: 3, declined: false, dm: 0, rtt: 0, unread: 0,
   name: store.get('name', ''), link: '', tries: 0, back: null, quiet: 0, unsent: [],
-  whisper: 0, talking: false, giphy: false, reading: false, lines: [], links: [], made: '', log: [], backup: null, packing: false,
+  whisper: 0, sealed: false, talking: false, giphy: false, reading: false, lines: [], links: [], made: '', log: [], backup: null, packing: false,
 };
 const send = (...parts) => {
   if (S.ws?.readyState !== 1) return;
@@ -156,7 +163,14 @@ function resetRoom(lost = false) {
 // The server returns what it accepted. Whatever is missing when the connection
 // breaks can be sent again, but never on its own: it could appear twice.
 const sameText = (sent, shown) => sent === shown || sent.startsWith('/') && shown.startsWith('\u0002');
-function arrived(uid, shown) {
+function arrived(uid, shown, before) {
+  // From the history: it did arrive, only the answer was lost.
+  if (before) {
+    const n = S.unsent.findIndex(m => m.failed && !m.uid && m.room === S.room && sameText(m.text, shown));
+    if (n >= 0) S.unsent.splice(n, 1);
+    drawUnsent();
+    return;
+  }
   const i = S.unsent.findIndex(m => !m.failed && m.uid === uid && sameText(m.text, shown));
   if (i >= 0) S.unsent = S.unsent.filter((m, j) => m.failed || j > i);
   drawUnsent();
@@ -165,7 +179,12 @@ function say(text) {
   const uid = S.dm ? S.people.get(S.dm)?.uid : 0;
   S.unsent.push({ room: S.room, uid, text, at: Date.now(), failed: false });
   if (S.unsent.length > 50) S.unsent.shift();
-  if (S.dm) chatSend(15, S.dm, text); else chatSend(4, text);
+  write(S.dm, text);
+}
+function unsentFailed(uid, text) {
+  const m = S.unsent.find(m => !m.failed && m.uid === uid && m.text === text);
+  if (m) m.failed = true;
+  drawUnsent();
 }
 function unsentTo(m) {
   if (!S.ready || S.lost) return;
@@ -188,10 +207,10 @@ function drawUnsent() {
   }));
 }
 setInterval(() => { if (S.unsent.length) drawUnsent(); }, 1000);
-function chatSend(...parts) {
+function wrapped(slot, ...parts) {
   if (!S.ready || S.lost) return;
-  const uid = S.dm ? S.people.get(S.dm)?.uid : 0;
-  if (!Number.isSafeInteger(uid) || (S.dm && uid <= 0)) return;
+  const uid = slot ? S.people.get(slot)?.uid : 0;
+  if (!Number.isSafeInteger(uid) || (slot && uid <= 0)) return;
   if (!S.scoped) return send(...parts);
   const bytes = new DataView(new ArrayBuffer(8));
   bytes.setBigInt64(0, BigInt(uid));
@@ -206,7 +225,11 @@ const roomName = id => {
 };
 
 // ---- Connection
-function connect() {
+let attempt = 0;
+async function connect() {
+  const mine = ++attempt;
+  try { await prepare(); } catch { fail(t('Dieser Browser kann die Anmeldung nicht. Bitte aktualisiere ihn.')); return; }
+  if (mine !== attempt) return;
   const url = location.origin.replace(/^http/, 'ws') + location.pathname.replace(/[^/]*$/, '') + 'ws';
   const ws = S.ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
@@ -224,13 +247,14 @@ function connect() {
       }
       return;
     }
-    if (ws === S.ws) handle(m[0], m.subarray(1));
+    if (ws === S.ws) take(m[0], m.subarray(1));
   };
   ws.onclose = e => gone(ws, e);
 }
 function gone(ws, e) {
     if (ws !== S.ws) return;
     S.ws = null;
+    drop(); S.sealed = false;
     // The server decided this. Anything else was an accident.
     if (e.code === 1008) { leave(e.reason ? said(e.reason) : t('Die Verbindung wurde getrennt.')); return; }
     if (S.ready || S.back) {
@@ -245,11 +269,13 @@ function gone(ws, e) {
     } else fail(t('Der Server nimmt keine Verbindung an.'));
 }
 function leave(why) {
+  attempt++;
   files.stop();
   S.unsent = [];
   resetRoom(); S.scoped = false;
   const ws = S.ws;
   S.ws = null;
+  drop(); S.sealed = false;
   ws?.close();
   Object.assign(S, { ready: false, lost: false, back: null, me: 0, room: LOBBY, chat: [], dm: 0, tries: 0, muted: true, deaf: false, away: false });
   S.people.clear();
@@ -265,12 +291,13 @@ function handle(kind, d) {
       S.uid = +text(d);
       go(S.back ? S.back.room : LOBBY);
       break;
-    case 2: audio.play(d[0], d[1] & 127, d.subarray(4)); if (d[1] & 128) S.whispers.set(d[0], performance.now()); break;
+    case 2: { const sound = hear(d); if (!sound) break; audio.play(d[0], d[1] & 127, sound); if (d[1] & 128) S.whispers.set(d[0], performance.now()); break; }
     case 3: person(d[0], d[1], json(d.subarray(2))); break;
-    case 4: if (d[0] === S.me) arrived(0, text(d.subarray(5))); post('room', d[0], u32(d.subarray(1)), { text: text(d.subarray(5)) }); break;
+    case 4: case 15: case 41: case 43: case 44: sealed(kind, d); break;
+    case 42: rolled(d); break;
     case 5:
       if (S.whisper === d[0]) { endWhisper(); toast(t('Die Person ist weg. Dein Mikrofon ist aus.')); }
-      S.people.delete(d[0]); S.speaking.delete(d[0]); audio.forget(d[0]); forget(d[0], CAM);
+      S.people.delete(d[0]); S.speaking.delete(d[0]); audio.forget(d[0]); forget(d[0], CAM); gathered();
       if (S.dm === d[0]) target(0);
       draw(); break;
     case 8: {
@@ -284,14 +311,8 @@ function handle(kind, d) {
     case 11: share(d[0], d[1]); break;
     case 12: picture(d); break;
     case 13: S.rooms = json(d); drawRooms(); refresh(); break;
-    case 15: {
-      const mine = d[0] === S.me;
-      if (mine) arrived(S.people.get(d[1])?.uid, text(d.subarray(6)));
-      post(mine ? 'to' : 'from', mine ? d[1] : d[0], u32(d.subarray(2)), { text: text(d.subarray(6)) });
-      break;
-    }
     case 19: (d[0] === CAM ? sendCam : sendScreen)?.key(); break;
-    case 22: S.transcript = d[0]; if (d[0] !== 1) S.declined = false; drawNotes(); drawTranscript(); break;
+    case 22: S.transcript = d[0]; transcribing(d[0]); if (d[0] !== 1) S.declined = false; drawNotes(); drawTranscript(); break;
     case 23: {
       const line = json(d);
       // Passages are finished in a different order than begun.
@@ -309,29 +330,20 @@ function handle(kind, d) {
     case 36: S.packing = false; S.backup = d.length === 24 ? hex(d.subarray(0, 16)) : null; refresh(); break;
     case 37: S.log = json(d); refresh(); break;
     case 24: files.allowed(d[0], d.subarray(1)); break;
-    case 25: {
-      const kind = d[1] === 0 ? 'room' : d[0] === S.me ? 'to' : 'from';
-      const size = Number(new DataView(d.buffer, d.byteOffset + 22, 8).getBigUint64(0));
-      post(kind, kind === 'to' ? d[1] : d[0], u32(d.subarray(2)), { text: '', file: { token: hex(d.subarray(6, 22)), size, name: text(d.subarray(30)) } });
-      break;
-    }
-    case 26: { const m = find(d); if (m) { m.card = json(d.subarray(4)); drawChat(); } break; }
-    case 27: { const m = find(d); if (m) { m.marks = json(d.subarray(4)); drawChat(); } break; }
+    case 25: delivered(d); break;
+    case 26: found(u32(d), json(d.subarray(4))); break;
     case 40: S.scoped = true; break;
     case 32: {
-      const newest = Math.max(0, ...S.chat.map(m => m.id));
-      for (const [id, uid, name, at, text] of json(d)) if (id > newest) {
-        S.chat.push({ kind: 'room', id, uid, name, text, time: clock(at) });
-        // It did arrive, only the answer was lost.
-        const i = uid === S.uid ? S.unsent.findIndex(m => m.failed && !m.uid && m.room === S.room && sameText(m.text, text)) : -1;
-        if (i >= 0) S.unsent.splice(i, 1);
+      // Rolls, and what was written before messages were sealed.
+      for (const [id, uid, name, at, text] of json(d)) {
+        if (uid === S.uid) arrived(0, text, true);
+        place({ kind: 'room', id, uid, name, text, time: clock(at), open: !text.startsWith('\u0002') }, true);
       }
       drawChat(true); break;
     }
     case 255: S.rtt = Math.round(performance.now() - new DataView(d.buffer, d.byteOffset, 8).getFloat64(0)); break;
   }
 }
-const find = d => { const id = u32(d); return S.chat.findLast(m => m.id === id); };
 setInterval(() => {
   if (!S.ready) return;
   // A browser may take minutes to notice that nobody answers any more.
@@ -350,6 +362,7 @@ function person(id, room, p) {
     if (S.room !== room) target(0, true);
     S.room = room;
     S.link = ''; history.replaceState(null, '', location.pathname);
+    arm();
     state(); send(21, V.receive ? 1 : 0);
     if (room !== LOBBY) audio.start();
     page();
@@ -369,6 +382,7 @@ function person(id, room, p) {
     S.people.set(id, p);
     // Never film on the server's word.
     if (id === S.me && p.state & CAMERA && !S.camera) send(20, 0);
+    if (id === S.me) settle(); else gathered();
   }
   draw();
 }
@@ -378,14 +392,17 @@ const clock = at => {
   const d = at ? new Date(at * 1000) : new Date(), time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return d.toDateString() === new Date().toDateString() ? time : d.toLocaleDateString([], { day: '2-digit', month: '2-digit' }) + ' ' + time;
 };
-function post(kind, from, id, more) {
-  const p = S.people.get(from) || { uid: 0, name: '?' };
-  S.chat.push({ kind, id, uid: p.uid, name: p.name, time: clock(), ...more });
+function place(m, quiet) {
+  if (S.chat.some(o => o.id === m.id)) return;
+  let i = S.chat.length;
+  // Older ones may be opened later. Notices stay where they are.
+  if (S.chat.some(o => o.id > m.id)) { i = S.chat.findLastIndex(o => o.id && o.id < m.id) + 1; }
+  S.chat.splice(i, 0, m);
   if (S.chat.length > 200) S.chat.shift();
-  if (document.hidden && from !== S.me) {
+  if (document.hidden && !quiet) {
     document.title = `(${++S.unread}) Wyrmchime`;
-    const s = more.file ? more.file.name : more.text.startsWith('\u0002') ? more.text.split('\u0002').slice(1, 4).filter((_, i) => i !== 1).join(' = ') : more.text;
-    phone.tell(kind === 'from' ? `${p.name} (${t('Private Nachricht')})` : p.name, s);
+    const s = m.file ? m.file.name : m.text.startsWith('\u0002') ? m.text.split('\u0002').slice(1, 4).filter((_, i) => i !== 1).join(' = ') : m.text;
+    phone.tell(m.kind === 'from' ? `${m.name} (${t('Private Nachricht')})` : m.name, s);
   }
   drawChat();
 }
@@ -415,7 +432,7 @@ const blobs = new Map();
 function loaded(f, type) {
   if (!blobs.has(f.token)) blobs.set(f.token, fetch('datei/' + f.token).then(async r => {
     if (!r.ok) throw 0;
-    return URL.createObjectURL(new Blob([await r.arrayBuffer()], { type }));
+    return URL.createObjectURL(f.key ? await openFile(r, f, type) : new Blob([await r.arrayBuffer()], { type }));
   }));
   return blobs.get(f.token);
 }
@@ -444,15 +461,15 @@ const nodes = new Map();
 function message(m, first) {
   if (m.kind === 'sys') return h('div.sys', {}, icon('info'), `${m.text} · ${m.time}`);
   const secret = m.kind !== 'room';
-  const react = e => () => send(27, [m.id >>> 24, m.id >>> 16 & 255, m.id >>> 8 & 255, m.id & 255], e);
+  const mark = e => () => react(m, e);
   const e = h('div.msg' + (first ? '.first' : '') + (secret ? '.private' : ''), {},
     first ? face(m.name, m.uid) : h('span'),
-    first ? h('div', {}, h('span.who', {}, m.name), h('span.dim', {}, `  #${m.uid} · ${m.time}` + (secret ? ' · ' + t(m.kind === 'to' ? 'privat von dir' : 'privat an dich') : ''))) : h('span'),
+    first ? h('div', {}, h('span.who', {}, m.name), h('span.dim', {}, `  #${m.uid} · ${m.time}` + (secret ? ' · ' + t(m.kind === 'to' ? 'privat von dir' : 'privat an dich') : '')), m.open ? h('span.dim', { title: t('Vor der Verschlüsselung geschrieben, der Server konnte es lesen') }, ' ', icon('eye')) : null) : h('span'),
     h('div.body' + (jumbo(m.text) ? '.jumbo' : ''), {}, linked(m.text), m.file ? attachment(m.file) : null,
       m.card && (m.card.title || m.card.site) ? h('a.card', { href: /^https?:/.test(m.card.url) ? m.card.url : '#', target: '_blank', rel: 'noopener noreferrer' }, h('div.dim', {}, m.card.site), m.card.title) : null,
-      m.marks?.length ? h('div.marks', {}, m.marks.map(([x, who]) => h('button' + (who.includes(S.uid) ? '.on' : ''), { onclick: react(x), title: who.map(u => [...S.people.values()].find(p => p.uid === u)?.name || '#' + u).join(', ') }, `${x} ${who.length}`))) : null),
-    h('div.react', {}, EMOJI.map(x => h('button', { onclick: react(x), 'aria-label': x }, x)),
-      h('button', { 'data-popup': m.id, title: t('Reagieren'), 'aria-label': t('Reagieren'), onclick: ev => reactMenu(ev.currentTarget, x => react(x)()) }, icon('smileplus'))));
+      m.marks?.length ? h('div.marks', {}, m.marks.map(([x, who]) => h('button' + (who.includes(S.uid) ? '.on' : ''), { onclick: mark(x), title: who.map(u => [...S.people.values()].find(p => p.uid === u)?.name || '#' + u).join(', ') }, `${x} ${who.length}`))) : null),
+    h('div.react', {}, EMOJI.map(x => h('button', { onclick: mark(x), 'aria-label': x }, x)),
+      h('button', { 'data-popup': m.id, title: t('Reagieren'), 'aria-label': t('Reagieren'), onclick: ev => reactMenu(ev.currentTarget, x => mark(x)()) }, icon('smileplus'))));
   e.onclick = ev => { if (ev.target.closest('button,a,img,video')) return; document.querySelectorAll('.tapped').forEach(x => x !== e && x.classList.remove('tapped')); e.classList.toggle('tapped'); };
   return e;
 }
@@ -461,6 +478,8 @@ const bottom = () => { const c = $('.chat'); if (c && stick) c.scrollTop = c.scr
 function drawChat(all) {
   const c = $('.chat');
   if (!c) return;
+  const lock = $('#locked');
+  if (lock) { lock.hidden = !K.locked; lock.textContent = K.locked ? t('{} ältere Nachrichten sind verschlüsselt und auf diesem Gerät nicht lesbar.', K.locked) : ''; }
   if (!S.chat.length) {
     c.replaceChildren(h('div.empty', {}, icon('chat'), h('h1', {}, t('Willkommen in der Runde')), h('span.dim', {}, t(inCall() ? 'Für eine private Nachricht einen Namen auswählen.' : 'Hier wird nur geschrieben. Zum Reden wähle einen Sprachraum.'))));
     nodes.clear();
@@ -487,25 +506,27 @@ function drawChat(all) {
 
 // ---- Files
 const files = {
-  waiting: new Map(), running: new Set(), n: 0,
+  waiting: new Map(), to: new Map(), running: new Set(), n: 0,
   offer(list) {
     for (const f of list) {
       if (!f.size) continue;
       const n = this.n = (this.n + 1) % 256;
       if (this.waiting.has(n)) { toast(t('Bitte kurz warten.')); break; }
       this.waiting.set(n, f);
-      const size = new DataView(new ArrayBuffer(8));
-      size.setBigUint64(0, BigInt(f.size));
-      chatSend(24, n, S.dm, new Uint8Array(size.buffer), f.name || 'Bild.png');
+      const size = new DataView(new ArrayBuffer(8)), slot = S.dm;
+      size.setBigUint64(0, BigInt(sealedSize(f.size)));
+      this.to.set(n, { slot, uid: slot ? S.people.get(slot)?.uid : 0, room: S.room, name: f.name || 'Bild.png', size: f.size });
+      // The server learns how long it is, but not what and for whom.
+      send(24, n, new Uint8Array(size.buffer));
     }
   },
   async allowed(n, token) {
-    const f = this.waiting.get(n);
-    this.waiting.delete(n);
+    const f = this.waiting.get(n), to = this.to.get(n);
+    this.waiting.delete(n); this.to.delete(n);
     // Without a token the server has already said why not.
     if (!f || token.length !== 16) return;
     const x = new XMLHttpRequest(), bar = h('progress', { max: 1, value: 0 });
-    const row = h('div.unsent', {}, icon('clip'), h('span', {}, f.name), bar, button('.plain', 'x', t('Senden abbrechen'), () => x.abort()));
+    const row = h('div.unsent', {}, icon('clip'), h('span', {}, f.name), bar, button('.plain', 'x', t('Senden abbrechen'), () => { if (x.readyState) x.abort(); else { this.running.delete(x); row.remove(); } }));
     this.running.add(x);
     $('#sending')?.append(row);
     x.upload.onprogress = e => { if (e.total) bar.value = e.loaded / e.total; };
@@ -513,10 +534,16 @@ const files = {
       this.running.delete(x); row.remove();
       if (x.status < 200 || x.status > 299) toast(`${t('Datei nicht gesendet')}: ${f.name}`);
     };
-    x.open('PUT', 'datei/' + hex(token));
-    x.send(f);
+    const name = hex(token);
+    try {
+      const { key, blob } = await sealFile(f);
+      if (!this.running.has(x)) return;
+      K.parcels.set(name, { ...to, key });
+      x.open('PUT', 'datei/' + name);
+      x.send(blob);
+    } catch { x.onloadend(); }
   },
-  stop() { for (const x of this.running) x.abort(); },
+  stop() { for (const x of this.running) x.abort(); this.running.clear(); },
 };
 
 // ---- Sound
@@ -649,7 +676,7 @@ const audio = {
     if (S.ws?.bufferedAmount > 60000 || c.byteLength > 400) return;
     const d = new Uint8Array(c.byteLength);
     c.copyTo(d);
-    send(2, ...(S.whisper ? [S.room | 128, S.whisper] : [S.room]), this.seq >> 8, this.seq & 255, d);
+    voice(this.seq, d);
     this.seq = this.seq + 1 & 65535;
   },
   async tone() {
@@ -761,7 +788,8 @@ function picture(d) {
   if (media === SCREEN ? !(S.watching && S.source === id) : !(S.people.get(id)?.state & CAMERA)) return;
   const name = id + '/' + media;
   if (!views.has(name)) views.set(name, new View(id, media));
-  views.get(name).push(d[4] << 8 | d[5], key === 1, d.slice(6));
+  const plain = openPicture(d);
+  if (plain) views.get(name).push(d[4] << 8 | d[5], key === 1, plain);
 }
 function forget(id, media) { views.get(id + '/' + media)?.close(); views.delete(id + '/' + media); }
 function stopVideo() { for (const v of views.values()) v.close(); views.clear(); }
@@ -878,7 +906,9 @@ class Publisher {
     const d = new Uint8Array(c.byteLength);
     c.copyTo(d);
     if (d.length > 490000) { this.want = true; return; }
-    send(12, S.room, this.media, c.type === 'key' ? 1 : 0, this.seq >> 8, this.seq & 255, d);
+    const head = new Uint8Array([S.room, this.media, c.type === 'key' ? 1 : 0, this.seq >> 8, this.seq & 255]), s = sealPicture(head, d);
+    if (!s) { this.want = true; return; }
+    send(12, head, s);
     this.seq = this.seq + 1 & 65535;
   }
   stop() { this.on = false; clearInterval(this.timer); this.held?.close(); this.held = null; this.stream.getTracks().forEach(x => { x.onended = null; x.stop(); }); if (this.enc.state !== 'closed') this.enc.close(); if (this.v) this.v.srcObject = null; }
@@ -964,10 +994,10 @@ function page() {
   const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { if (picking === targetVersion) files.offer([...pick.files]); else toast(t('Empfänger geändert. Versand abgebrochen.')); pick.value = ''; } });
   const chat = h('div.chat', { onscroll: () => { stick = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 60; } });
   const main = h('div.main', {},
-    h('nav.side', {}, h('div.head', {}, h('img', { src: 'icon.png', alt: '' }), h('div', {}, h('b', {}, 'Wyrmchime'), h('span.dim', { id: 'rtt' }, ''))), h('div', { id: 'rooms' })),
+    h('nav.side', {}, h('div.head', {}, h('img', { src: 'icon.png', alt: '' }), h('div', {}, h('b', {}, 'Wyrmchime'), h('span.dim', { id: 'rtt' }, ''), h('span.dim', { id: 'safe' }, ''))), h('div', { id: 'rooms' })),
     h('main.stage', {}, h('header.top', {}, h('button.icon.menu', { onclick: e => { e.stopPropagation(); main.classList.add('open'); }, 'aria-label': t('Sprachräume') }, icon('users')), h('h1', { id: 'title' }),
         h('button.icon', { id: 'reading', hidden: true, 'aria-label': t('Mitschrift'), onclick: () => { S.reading = !S.reading; drawTranscript(); drawChat(true); } }, icon('captions'))),
-      h('div.notes'), h('div.videos'), chat, h('div.script', { hidden: true }), h('div', { id: 'sending' }), h('div', { id: 'unsent' }), h('div', { id: 'to' }),
+      h('div.notes'), h('div.videos'), h('div.dim', { id: 'locked', hidden: true }), chat, h('div.script', { hidden: true }), h('div', { id: 'sending' }), h('div', { id: 'unsent' }), h('div', { id: 'to' }),
       h('div.write', {}, pick, button('', 'clip', t('Dateien senden'), () => { picking = targetVersion; pick.click(); }),
         menu('smile', t('Emojis, GIFs und Effekte'), emojiMenu), menu('dices', t('Würfeln'), diceMenu), input, button('.gold', 'send', t('Senden'), write))),
     h('footer.bar'));
@@ -983,6 +1013,7 @@ function draw() {
   if (!$('.main')) return;
   audio.apply(); drawRooms(); drawNotes(); drawBar(); drawTranscript(); refresh();
   $('#title').textContent = roomName(S.room);
+  $('#safe').replaceChildren(icon('lock'), t(S.sealed ? 'Ende-zu-Ende verschlüsselt' : 'Schlüssel werden ausgetauscht …'));
   $('.write textarea').placeholder = S.dm ? t('Private Nachricht') : t('Nachricht an {}', roomName(S.room));
   const to = S.people.get(S.dm);
   $('#to').replaceChildren(...(to ? [h('div.to', {}, icon('lock'), `${t('Private Nachricht')} · ${to.name}`, button('.plain', 'x', t('Schließen'), () => { target(0); draw(); }))] : []));
@@ -1004,8 +1035,8 @@ function drawRooms() {
     ...r.people.map(g => {
       const here = +id === S.room ? S.people.get(g.id) : null, f = face(g.name, g.uid);
       if (here) f.dataset.slot = g.id;
-      const flags = here ? [S.whisper === g.id && 'ear', here.state & AGREES && 'captions', here.state & CAMERA && 'video', S.source === g.id && 'share', here.state & 4 && 'cup', here.state & 2 && 'deaf', here.rights & MUTE ? 'ban' : here.state & 1 && +id !== LOBBY && 'micoff'] : [];
-      const kids = [f, h('span.n', {}, g.name + (g.id === S.me ? ` (${t('Du')})` : '')), (g.rights & 7) === 4 ? icon('crown') : (g.rights & 7) >= 2 ? icon('shield') : null, ...flags.filter(Boolean).map(icon)];
+      const flags = here ? [S.whisper === g.id && 'ear', here.state & AGREES && 'captions', here.state & CAMERA && 'video', S.source === g.id && 'share', here.state & 4 && 'cup', K.who.get(g.uid)?.trust === 'checked' && 'checked', K.who.get(g.uid)?.trust === 'changed' && 'alert', here.state & 2 && 'deaf', here.rights & MUTE ? 'ban' : here.state & 1 && +id !== LOBBY && 'micoff'] : [];
+      const kids = [f, h('span.n', {}, g.name + (g.id === S.me ? ` (${t('Du')})` : here && K.who.get(g.uid)?.app === false && K.who.get(g.uid).trust !== 'outside' ? ' · Browser' : '')), (g.rights & 7) === 4 ? icon('crown') : (g.rights & 7) >= 2 ? icon('shield') : null, ...flags.filter(Boolean).map(icon)];
       const own = g.id === S.me, moves = own || rank >= 2 && rank > (g.rights & 7);
       return h('button.guest', { onclick: () => profile(g.id), oncontextmenu: e => { e.preventDefault(); profile(g.id); }, draggable: moves ? 'true' : undefined, title: moves ? t('Zum Verschieben auf einen Raum ziehen') : undefined,
         ondragstart: e => { dragged = { id: g.id, uid: g.uid, from: +id }; e.dataTransfer.setData('text/plain', g.name); }, ondragend: () => { dragged = null; } }, kids);
@@ -1025,14 +1056,15 @@ function dialog(name, title, ...kids) {
   return o;
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') { document.querySelector('.over:not(#lost)')?.remove(); $('.main')?.classList.remove('open'); } });
+const HEARS = 'Für die Mitschrift bekommt der Server den Schlüssel deiner Stimme und hört sie unverschlüsselt. Chat und Bilder bleiben geschützt.';
 function drawNotes() {
   const box = $('.notes');
   if (!box) return;
   const agrees = myself().state & AGREES, list = [];
   if (audio.problem && inCall()) list.push(h('div.callout', { role: 'alert' }, icon('alert'), h('span', {}, audio.problem), h('button', { onclick: () => audio.start() }, t('Erneut versuchen'))));
   if (S.whisper) list.push(h('div.callout.info', {}, icon('ear'), h('span', {}, t('Du flüsterst mit {}. Nur ihr beide hört es.', S.people.get(S.whisper)?.name || '')), h('button', { onclick: () => whisper(0) }, t('Nicht mehr flüstern'))));
-  if (S.transcript === 1 && !agrees && !S.declined) list.push(h('div.callout.info', {}, icon('captions'), h('span', {}, t('Hier läuft eine Mitschrift. Deine Stimme wird nur mitgeschrieben, wenn du zustimmst.')), h('button', { onclick: () => send(23, 1) }, t('Zustimmen')), h('button', { onclick: () => { S.declined = true; drawNotes(); } }, t('Ablehnen'))));
-  if (S.transcript === 1 && agrees) list.push(h('div.callout.info', {}, icon('captions'), h('span', {}, t('Deine Stimme wird mitgeschrieben.')), h('button', { onclick: () => { S.declined = true; send(23, 0); } }, t('Beenden'))));
+  if (S.transcript === 1 && !agrees && !S.declined) list.push(h('div.callout.info', {}, icon('captions'), h('span', {}, t('Hier läuft eine Mitschrift. Deine Stimme wird nur mitgeschrieben, wenn du zustimmst.')), h('span.dim', {}, t(HEARS)), h('button', { onclick: () => agree(true) }, t('Zustimmen')), h('button', { onclick: () => { S.declined = true; drawNotes(); } }, t('Ablehnen'))));
+  if (S.transcript === 1 && agrees) list.push(h('div.callout.info', {}, icon('captions'), h('span', {}, t('Deine Stimme wird mitgeschrieben.')), h('button', { onclick: () => { S.declined = true; agree(false); } }, t('Beenden'))));
   if (S.source && S.source !== S.me && S.people.has(S.source)) list.push(h('div.callout.info', {}, icon('share'), h('span', {}, t('{} teilt den Bildschirm', S.people.get(S.source).name)),
     h('button' + (S.watching ? '' : '.gold'), { onclick: () => {
       if (!window.VideoDecoder) { toast(t('Dieser Browser kann kein Bild empfangen.')); return; }
@@ -1083,4 +1115,6 @@ await language().catch(() => {});
 phone.start();
 login();
 
-export { $, h, t, icon, button, dialog, toast, send, state, store, hex, enc, inCall, myself, draw, face, chatSend, say, audio, go, roomName, target, loaded, phone, V, cameraWish, changeVideo, toggleCamera, toggleShare, LOBBY, MUTE, SILENT, NO_VIDEO, AGREES };
+const TEXTLINK = /https?:\/\/[^\s<>"]+/;
+const people = () => { drawRooms(); refresh(); };
+export { u32, identity, keep, remember, handle, arrived, place, drawChat, clock, unsentFailed, wrapped, TEXTLINK, people, HEARS, $, h, t, icon, button, dialog, toast, send, state, store, hex, enc, inCall, myself, draw, face, say, audio, go, roomName, target, loaded, phone, V, cameraWish, changeVideo, toggleCamera, toggleShare, LOBBY, MUTE, SILENT, NO_VIDEO, AGREES };

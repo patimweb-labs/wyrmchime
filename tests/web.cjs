@@ -50,7 +50,7 @@ async function check() {
     for (const p of [a, b]) await by(p, 'Mikro aus').waitFor();
     await guest(b, 'Lina').waitFor();
 
-    step = 'dice';
+    step = 'dice'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Würfeln').click();
     await a.locator('.popup input').nth(0).fill('2');
     await a.locator('.popup input').nth(1).fill('5');
@@ -58,7 +58,7 @@ async function check() {
     await a.locator('.popup').getByText('W20', { exact: true }).click();
     await b.locator('.roll').filter({ hasText: '2w20 + 5' }).waitFor();
 
-    step = 'emoji';
+    step = 'emoji'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Emojis, GIFs und Effekte').click();
     await a.fill('.popup input', 'drache');
     await a.waitForFunction(() => { const n = document.querySelectorAll('.popup .grid button').length; return n > 0 && n < 5; });
@@ -70,7 +70,7 @@ async function check() {
     await b.locator('.body.jumbo').waitFor();
     assert.equal(await a.locator('.popup').count(), 1);
 
-    step = 'effects';
+    step = 'effects'; console.error(new Date().toISOString().slice(14, 19), step);
     await a.locator('.popup').getByRole('tab', { name: 'Effekte' }).click();
     await a.locator('.popup').getByText('Konfetti').click();
     for (const p of [a, b]) await p.locator('#effects').waitFor({ state: 'attached' });
@@ -80,7 +80,7 @@ async function check() {
     await a.keyboard.press('Escape');
     assert.equal(await a.locator('.popup').count(), 0);
 
-    step = 'reaction';
+    step = 'reaction'; console.error(new Date().toISOString().slice(14, 19), step);
     await b.locator('.msg').last().hover();
     await b.locator('.msg').last().getByRole('button', { name: 'Reagieren' }).click();
     await b.fill('.popup input', 'pizza');
@@ -88,7 +88,7 @@ async function check() {
     await b.locator('.popup .grid button').first().click();
     await a.locator('.marks button').filter({ hasText: '🍕 1' }).waitFor();
 
-    step = 'whisper';
+    step = 'whisper'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Mikro aus').click();
     await talks(b, 'Lina').waitFor();
     await guest(a, 'Nils').click();
@@ -107,7 +107,7 @@ async function check() {
     await b.locator('button.room').nth(1).click();
     await guest(a, 'Nils').locator('.face[data-slot]').waitFor();
 
-    step = 'push-to-talk';
+    step = 'push-to-talk'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Einstellungen').click();
     await a.getByText('Push-to-Talk').click();
     await a.getByText('Taste aufnehmen').click();
@@ -131,7 +131,7 @@ async function check() {
     await by(a, 'Einstellungen').click();
     await a.getByText('Push-to-Talk').click();
 
-    step = 'microphone test';
+    step = 'microphone test'; console.error(new Date().toISOString().slice(14, 19), step);
     await a.locator('.box').getByText('Mikrofon testen').click();
     await quiet(b, 'Lina');
     await a.locator('.box').getByText('Test stoppen').click();
@@ -145,7 +145,7 @@ async function check() {
     await a.locator('.box').getByText('Abbrechen').click();
     for (const [i, tab] of ['Ausgabe', 'Filter', 'Allgemein'].entries()) { await a.getByRole('tab', { name: tab }).click(); await shot(a, 'einstellungen' + i); }
 
-    step = 'looks and language';
+    step = 'looks and language'; console.error(new Date().toISOString().slice(14, 19), step);
     for (const l of ['realm', 'vault', 'pact', 'wyrm']) {
       await a.locator(`button.look[data-look=${l}]`).click();
       if (shots) { await a.waitForTimeout(250); await shot(a, 'design-' + l); }
@@ -159,7 +159,7 @@ async function check() {
     await talks(b, 'Lina').waitFor();
     await by(a, 'Mikro an').click();
 
-    step = 'sounds';
+    step = 'sounds'; console.error(new Date().toISOString().slice(14, 19), step);
     const wav = path.join(dir, 'Horn.wav');
     tone(wav);
     await by(a, 'Klänge und Musik').click();
@@ -173,15 +173,33 @@ async function check() {
     await quiet(b, 'Lina');
     await close(a);
 
-    step = 'upload';
+    step = 'upload'; console.error(new Date().toISOString().slice(14, 19), step);
     let token;
     a.on('request', r => { if (r.method() === 'PUT') token = r.url().split('/').pop(); });
     const [chooser] = await Promise.all([a.waitForEvent('filechooser'), by(a, 'Dateien senden').click()]);
     await chooser.setFiles(wav);
     await b.locator('.file').getByText('Horn.wav').waitFor();
     await a.locator('#sending > *').waitFor({ state: 'detached' });
+    // The other one gets exactly what was sent.
+    const [got] = await Promise.all([b.waitForEvent('download'), b.locator('.file').getByRole('button', { name: 'Speichern' }).click()]);
+    assert.ok(fs.readFileSync(await got.path()).equals(fs.readFileSync(wav)));
 
-    step = 'moderation';
+    step = 'safety number'; console.error(new Date().toISOString().slice(14, 19), step);
+    const numbers = [];
+    for (const [p, name] of [[a, 'Nils'], [b, 'Lina']]) {
+      await guest(p, name).click();
+      numbers.push(await p.locator('.box .number').textContent());
+      await shot(p, 'sicherheitsnummer-' + name);
+      if (p === b) await close(p);
+    }
+    assert.match(numbers[0], /\d{5}/);
+    assert.equal(numbers[0], numbers[1]);
+    await a.locator('.box').getByText('Als geprüft markieren').click();
+    await a.locator('.box').getByText('Geprüft', { exact: false }).first().waitFor();
+    await close(a);
+    assert.match(await guest(a, 'Nils').textContent(), /Browser/);
+
+    step = 'moderation'; console.error(new Date().toISOString().slice(14, 19), step);
     await guest(a, 'Nils').click();
     await a.locator('.box').getByText('Chat sperren').click();
     await a.locator('.box').getByRole('tab', { name: 'Mitglied' }).click();
@@ -195,7 +213,7 @@ async function check() {
     await guest(a, 'Nils').dragTo(a.locator('button.room').nth(1));
     await b.locator('#title').getByText('Taverne').waitFor();
 
-    step = 'rooms';
+    step = 'rooms'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Neuer Raum').click();
     await a.fill('.box input', 'Drachenhort');
     await a.keyboard.press('Enter');
@@ -208,7 +226,7 @@ async function check() {
     await a.locator('.box .wide').click();
     await b.locator('button.room').getByText('Drachenhort').waitFor({ state: 'detached' });
 
-    step = 'links and log';
+    step = 'links and log'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Rechte und Räume').click();
     await a.getByRole('tab', { name: 'Einladen' }).click();
     await a.locator('.box .line').first().waitFor();
@@ -230,7 +248,7 @@ async function check() {
     await shot(a, 'protokoll');
     await close(a);
 
-    step = 'camera and screen';
+    step = 'camera and screen'; console.error(new Date().toISOString().slice(14, 19), step);
     await by(a, 'Einstellungen').click();
     await a.getByRole('tab', { name: 'Allgemein' }).click();
     await a.locator('.box').getByRole('button', { name: 'Kamera', exact: true }).click();
@@ -270,7 +288,7 @@ async function check() {
     await b.locator('.video canvas').waitFor({ state: 'detached' });
 
     // This server neither writes down nor searches: its answers are played in.
-    step = 'transcript and pictures';
+    step = 'transcript and pictures'; console.error(new Date().toISOString().slice(14, 19), step);
     const tell = (p, kind, data) => p.evaluate(([k, d]) => {
       const b = typeof d === 'number' ? [d] : new TextEncoder().encode(JSON.stringify(d));
       window.lastSocket.onmessage({ data: new Uint8Array([k, ...b]).buffer });
@@ -299,7 +317,7 @@ async function check() {
 
     // Only an owner may pack a backup, so the page is told that it is one. The
     // file behind the answer is the sound sent before.
-    step = 'backup';
+    step = 'backup'; console.error(new Date().toISOString().slice(14, 19), step);
     await a.evaluate(([token, size]) => {
       const slot = +document.querySelector('.bar [data-slot]').dataset.slot;
       const say = m => window.lastSocket.onmessage({ data: new Uint8Array(m).buffer });
@@ -316,10 +334,13 @@ async function check() {
     await a.evaluate(() => window.answer());
     const [packed] = await Promise.all([a.waitForEvent('download'), a.locator('.box').getByText('Speichern', { exact: true }).click()]);
     assert.match(packed.suggestedFilename(), /^wyrmchime-\d{4}-\d\d-\d\d\.wcb$/);
-    assert.deepEqual(fs.readFileSync(await packed.path()), fs.readFileSync(wav));
+    // What lies on the server is sealed: 16 bytes more for every 64 KiB.
+    const plain = fs.readFileSync(wav), lies = fs.readFileSync(await packed.path());
+    assert.equal(lies.length, plain.length + 16 * Math.ceil(plain.length / 65536));
+    assert.equal(lies.includes(plain.subarray(0, 32)), false);
     await close(a);
 
-    step = 'phone';
+    step = 'phone'; console.error(new Date().toISOString().slice(14, 19), step);
     await a.setViewportSize({ width: 360, height: 740 });
     await a.waitForTimeout(300);
     assert.equal(await a.evaluate(() => document.documentElement.scrollWidth), 360);

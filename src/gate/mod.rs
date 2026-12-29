@@ -49,6 +49,13 @@ fn page(kind: &'static str, data: &'static [u8]) -> Response {
     }
     r
 }
+/// Two megabytes, a third of that when packed. Every browser unpacks it.
+async fn packed() -> Response {
+    let mut r = page("application/wasm", include_bytes!("keys_bg.wasm.gz"));
+    let gzip = HeaderValue::from_static("gzip");
+    r.headers_mut().insert(header::CONTENT_ENCODING, gzip);
+    r
+}
 pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool: Links) {
     let listener = crate::net::socket(addr, true).map(std::net::TcpListener::from);
     let listener = match listener.and_then(tokio::net::TcpListener::from_std) {
@@ -68,6 +75,9 @@ pub(crate) async fn serve(addr: SocketAddr, events: mpsc::Sender<Vec<u8>>, pool:
         .route("/", file!("index.html", "text/html; charset=utf-8"))
         .route("/app.js", file!("app.js", JS))
         .route("/extra.js", file!("extra.js", JS))
+        .route("/sealed.js", file!("sealed.js", JS))
+        .route("/keys.js", file!("keys.js", JS))
+        .route("/keys_bg.wasm", get(packed))
         .route(
             "/emoji.tsv",
             file!("../../assets/emoji.tsv", "text/plain; charset=utf-8"),

@@ -24,6 +24,7 @@ async function check() {
     await p.fill('#name','Lina');
     await p.click('form button.gold');
     await p.locator('button.room').nth(1).click();
+    await p.locator('#title').getByText('Taverne').waitFor();
     const input = p.locator('textarea');
     await input.fill('public draft');
     await p.locator('button.guest').filter({hasText:'Mira'}).click();
