@@ -50,9 +50,12 @@ jobs:
       - if: matrix.target
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
-          brew fetch --bottle-tag=arm64_sonoma opus
+          # Homebrew gibt das Paket für Apple-Chips auf einem Intel-Mac nicht heraus.
+          curl -fsSL -H 'Authorization: Bearer QQ==' -o "$RUNNER_TEMP/opus.tgz" \
+            https://ghcr.io/v2/homebrew/core/opus/blobs/sha256:9b159efdfe3b5a31e5f4db9bac8cf40054ac301c508215f7db13cfc6ca661a66
+          echo "9b159efdfe3b5a31e5f4db9bac8cf40054ac301c508215f7db13cfc6ca661a66  $RUNNER_TEMP/opus.tgz" | shasum -a 256 -c
           mkdir "$RUNNER_TEMP/opus"
-          tar xzf "$(brew --cache --bottle-tag=arm64_sonoma opus)" -C "$RUNNER_TEMP/opus" --strip-components 2
+          tar xzf "$RUNNER_TEMP/opus.tgz" -C "$RUNNER_TEMP/opus" --strip-components 2
           # Nur die statische Fassung, sonst fehlt sie später auf anderen Rechnern.
           rm "$RUNNER_TEMP"/opus/lib/*.dylib
           lipo -archs "$RUNNER_TEMP/opus/lib/libopus.a" | grep -x arm64
