@@ -50,9 +50,9 @@ jobs:
       - if: matrix.target
         run: |
           rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
-          brew fetch --bottle-tag=arm64_sequoia opus
+          brew fetch --bottle-tag=arm64_sonoma opus
           mkdir "$RUNNER_TEMP/opus"
-          tar xzf "$(brew --cache --bottle-tag=arm64_sequoia opus)" -C "$RUNNER_TEMP/opus" --strip-components 2
+          tar xzf "$(brew --cache --bottle-tag=arm64_sonoma opus)" -C "$RUNNER_TEMP/opus" --strip-components 2
           # Nur die statische Fassung, sonst fehlt sie später auf anderen Rechnern.
           rm "$RUNNER_TEMP"/opus/lib/*.dylib
           lipo -archs "$RUNNER_TEMP/opus/lib/libopus.a" | grep -x arm64
