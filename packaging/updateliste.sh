@@ -5,7 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../dist"
 version=$1 key=$2 files=
 for pair in linux-x86_64=Wyrmchime-Linux-x86_64 windows-x86_64=Wyrmchime-Windows-x86_64.exe \
-    macos-aarch64=Wyrmchime-macOS-Apple.zip macos-x86_64=Wyrmchime-macOS-Intel.zip; do
+    macos-aarch64=Wyrmchime-macOS-Apple.zip macos-x86_64=Wyrmchime-macOS-Intel.zip \
+    windows-x86_64-setup=Wyrmchime-Windows-Setup.exe \
+    linux-x86_64-deb=Wyrmchime-Linux.deb linux-x86_64-rpm=Wyrmchime-Linux.rpm; do
     name=${pair#*=}
     sum=$(sha256sum "$name" | cut -d' ' -f1)
     files+="${files:+,}\"${pair%%=*}\":{\"name\":\"$name\",\"size\":$(stat -c %s "$name"),\"sha256\":\"$sum\"}"

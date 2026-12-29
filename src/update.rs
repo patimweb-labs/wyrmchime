@@ -25,8 +25,12 @@ pub enum State {
     Found(String),
     /// Percent.
     Loading(u8),
+    /// The system asks and installs.
+    Installing,
     /// Installed, starts with the next launch.
     Ready,
+    /// The Windows setup waits for us to go and starts the new version.
+    Leave,
     Failed(String),
 }
 #[derive(Clone, Debug, Deserialize)]
@@ -39,6 +43,40 @@ struct Item {
 struct List {
     version: String,
     files: HashMap<String, Item>,
+}
+/// How this copy came onto the computer, and so how it is replaced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// Program or macOS package, exchanged in its place.
+    Place,
+    Setup,
+    Deb,
+    Rpm,
+}
+impl Way {
+    fn here() -> Self {
+        let Ok(exe) = std::env::current_exe() else {
+            return Way::Place;
+        };
+        if cfg!(windows) && exe.with_file_name("unins000.exe").is_file() {
+            return Way::Setup;
+        }
+        if cfg!(target_os = "linux") && exe.starts_with("/usr/bin") {
+            let debian = Path::new("/var/lib/dpkg/status").exists();
+            return if debian { Way::Deb } else { Way::Rpm };
+        }
+        Way::Place
+    }
+    /// Name of the file in the list. Versions up to 0.4 know the plain ones only.
+    fn key(self) -> String {
+        let kind = match self {
+            Way::Place => "",
+            Way::Setup => "-setup",
+            Way::Deb => "-deb",
+            Way::Rpm => "-rpm",
+        };
+        format!("{}-{}{kind}", std::env::consts::OS, std::env::consts::ARCH)
+    }
 }
 /// Where to look and whom to believe.
 struct Source {
@@ -65,7 +103,7 @@ impl Source {
         }
     }
     /// The newest version, if it is newer than `than`.
-    fn search(&self, than: &str) -> Result<Option<(String, Item)>> {
+    fn search(&self, than: &str, way: Way) -> Result<Option<(String, Item)>> {
         let url = format!("{}/latest/download/update.txt", self.page);
         let mut answer = self.http.get(&url).call()?;
         let mut text = Vec::new();
@@ -78,9 +116,11 @@ impl Source {
         if number(&list.version)? <= number(than)? {
             return Ok(None);
         }
-        let mine = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
         // Without a file for this computer there is nothing to offer.
-        Ok(list.files.get(&mine).map(|f| (list.version, f.clone())))
+        Ok(list
+            .files
+            .get(&way.key())
+            .map(|f| (list.version, f.clone())))
     }
     /// First line: signature. The rest: what was signed.
     fn read(&self, text: &[u8]) -> Result<List> {
@@ -195,7 +235,7 @@ fn unpack(file: &Path, target: &Path) -> Result<PathBuf> {
 }
 fn install(source: &Source, version: &str, target: &Path, step: &dyn Fn(u8)) -> Result<()> {
     let (newest, item) = source
-        .search(version)?
+        .search(version, Way::Place)?
         .context("Diese Version ist schon installiert.")?;
     let file = beside(target, ".neu");
     let done = source
@@ -205,6 +245,42 @@ fn install(source: &Source, version: &str, target: &Path, step: &dyn Fn(u8)) -> 
     remove(&file);
     remove(&beside(target, ".entpackt"));
     done
+}
+/// The command a person would type, behind the password window of the system.
+fn package_command(way: Way, file: &Path) -> Vec<std::ffi::OsString> {
+    let tools: &[&str] = match way {
+        Way::Deb => &["/usr/bin/apt-get"],
+        _ => &["/usr/bin/dnf", "/usr/bin/zypper"],
+    };
+    let there = tools.iter().find(|p| Path::new(p).exists());
+    let tool = *there.unwrap_or(&tools[0]);
+    let args: &[&str] = if tool.ends_with("zypper") {
+        &["--non-interactive", "install", "--allow-unsigned-rpm"]
+    } else {
+        &["install", "-y"]
+    };
+    let mut c: Vec<_> = std::iter::once(&tool)
+        .chain(args)
+        .map(|a| a.into())
+        .collect();
+    c.push(file.into());
+    c
+}
+fn folder() -> PathBuf {
+    crate::profile_dir().join("update")
+}
+/// The checked file, in a folder that nothing else uses.
+fn fetch(source: &Source, way: Way, than: &str, dir: &Path, step: &dyn Fn(u8)) -> Result<PathBuf> {
+    let (newest, item) = source
+        .search(than, way)?
+        .context("Diese Version ist schon installiert.")?;
+    // The name is part of a path here, `load` allows no separators.
+    ensure!(!item.name.starts_with('.'), "name");
+    remove(dir);
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join(Path::new(&item.name).file_name().context("name")?);
+    source.load(&newest, &item, &file, step)?;
+    Ok(file)
 }
 
 /// Searches and installs in the background.
@@ -223,7 +299,7 @@ impl Updater {
     fn busy(&self) -> bool {
         matches!(
             self.state(),
-            State::Searching | State::Loading(_) | State::Ready
+            State::Searching | State::Loading(_) | State::Installing | State::Ready | State::Leave
         )
     }
     /// `quiet` keeps problems to itself: nobody asked.
@@ -234,7 +310,7 @@ impl Updater {
         self.set(State::Searching);
         let me = self.clone();
         std::thread::spawn(move || {
-            me.set(match Source::official().search(VERSION) {
+            me.set(match Source::official().search(VERSION, Way::here()) {
                 Ok(Some((version, _))) => State::Found(version),
                 Ok(None) => State::Current,
                 Err(_) if quiet => State::Idle,
@@ -254,15 +330,38 @@ impl Updater {
                 me.set(State::Loading(p));
                 wake();
             };
-            let done = installed().and_then(|target| {
-                install(&Source::official(), VERSION, &target, &step)?;
-                Ok(target)
-            });
+            let way = Way::here();
+            let done = if way == Way::Place {
+                installed().and_then(|target| {
+                    install(&Source::official(), VERSION, &target, &step)?;
+                    Ok(Some(target))
+                })
+            } else {
+                let file = fetch(&Source::official(), way, VERSION, &folder(), &step);
+                file.and_then(|file| {
+                    me.set(State::Installing);
+                    wake();
+                    if way == Way::Setup {
+                        std::process::Command::new(file)
+                            .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
+                            .spawn()?;
+                        return Ok(None);
+                    }
+                    let ok = std::process::Command::new("pkexec")
+                        .args(package_command(way, &file))
+                        .status()?
+                        .success();
+                    ensure!(ok, "Die Installation wurde abgebrochen.");
+                    remove(&folder());
+                    Ok(Some("/usr/bin/wyrmchime".into()))
+                })
+            };
             me.set(match done {
-                Ok(target) => {
+                Ok(Some(target)) => {
                     *me.target.lock().unwrap() = Some(target);
                     State::Ready
                 }
+                Ok(None) => State::Leave,
                 Err(e) => State::Failed(format!("Update fehlgeschlagen: {e}")),
             });
             wake();
@@ -284,6 +383,7 @@ impl Updater {
 }
 /// Windows cannot delete the old program while it runs. The next start can.
 pub fn tidy() {
+    remove(&folder());
     if let Ok(target) = installed() {
         remove(&beside(&target, ".alt"));
     }
@@ -341,9 +441,9 @@ mod tests {
     fn only_newer_and_signed_versions_count() {
         let body = list("1.10.0", b"neu");
         let s = source(vec![("update.txt", signed(&pair(), &body))]);
-        assert_eq!(s.search("1.9.3").unwrap().unwrap().0, "1.10.0");
-        assert!(s.search("1.10.0").unwrap().is_none());
-        assert!(s.search("2.0.0").unwrap().is_none());
+        assert_eq!(s.search("1.9.3", Way::Place).unwrap().unwrap().0, "1.10.0");
+        assert!(s.search("1.10.0", Way::Place).unwrap().is_none());
+        assert!(s.search("2.0.0", Way::Place).unwrap().is_none());
         let other = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
         for bad in [signed(&other, &body), b"".to_vec(), body.into_bytes(), {
             let mut m = signed(&pair(), &list("1.10.0", b"neu"));
@@ -351,7 +451,9 @@ mod tests {
             m[end] ^= 1;
             m
         }] {
-            assert!(source(vec![("update.txt", bad)]).search("1.0.0").is_err());
+            assert!(source(vec![("update.txt", bad)])
+                .search("1.0.0", Way::Place)
+                .is_err());
         }
         assert_eq!(hex::decode(KEY).unwrap().len(), 32);
     }
@@ -376,5 +478,32 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"neues Programm");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn only_the_right_file_is_kept_for_the_installer() {
+        let home = std::env::temp_dir().join(format!("wyrmchime-paket-{}", std::process::id()));
+        let good = b"neues Paket";
+        let text = |name: &str| {
+            let body = list("2.0.0", good).replace("\"app\"", &format!("\"{name}\""));
+            let plain = format!("\"{}\"", Way::Place.key());
+            signed(
+                &pair(),
+                &body.replace(&plain, &format!("\"{}\"", Way::Rpm.key())),
+            )
+        };
+        let get = |name: &str, body: &[u8]| {
+            let s = source(vec![("update.txt", text(name)), ("app.rpm", body.to_vec())]);
+            // Older versions do not see the packages.
+            assert!(s.search("1.0.0", Way::Place).unwrap().is_none());
+            fetch(&s, Way::Rpm, "1.0.0", &home, &|_| ())
+        };
+        for bad in [&b"falsches Paket"[..], b"neues", b"neues Pakeu", b""] {
+            assert!(get("app.rpm", bad).is_err());
+        }
+        for name in ["../app.rpm", ".app.rpm", "a/app.rpm", "-y app.rpm"] {
+            assert!(get(name, good).is_err(), "{name}");
+        }
+        assert_eq!(std::fs::read(get("app.rpm", good).unwrap()).unwrap(), good);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

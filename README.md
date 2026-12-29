@@ -17,8 +17,19 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 - **Designs:** Wyrmchime, Königreich, Ödland und Blutpakt, jeweils mit eigenen Farben, Knöpfen, Rahmen, Schrift und Mauszeigern. Umschalten geht in den Einstellungen unter **Allgemein**. Dort lassen sich für jedes Design auch eigene Mauszeiger als PNG oder CUR auswählen.
 - **Kompaktes Fenster** fürs Spielen, bei jeder Breite erreichbar.
 
-## In Arbeit
+## Installieren
 
+| System | Datei | So geht es |
+| --- | --- | --- |
+| Windows | [Setup](https://github.com/patimweb-labs/wyrmchime/releases/latest/download/Wyrmchime-Windows-Setup.exe) | Öffnen und installieren. Beim ersten Mal „Weitere Informationen“ und „Trotzdem ausführen“ wählen |
+| macOS | [Apple-Chip](https://github.com/patimweb-labs/wyrmchime/releases/latest/download/Wyrmchime-macOS-Apple.dmg) · [Intel](https://github.com/patimweb-labs/wyrmchime/releases/latest/download/Wyrmchime-macOS-Intel.dmg) | Öffnen und die App auf „Programme“ ziehen. Beim ersten Mal unter Systemeinstellungen → Datenschutz & Sicherheit erlauben |
+| Linux | [Ubuntu, Debian](https://github.com/patimweb-labs/wyrmchime/releases/latest/download/Wyrmchime-Linux.deb) · [Fedora](https://github.com/patimweb-labs/wyrmchime/releases/latest/download/Wyrmchime-Linux.rpm) | Doppelklicken und installieren. Ab Ubuntu 24.04 |
+
+**Updates** meldet die App selbst. Ein Klick auf „Jetzt aktualisieren“ lädt die neue Version, prüft ihre Signatur und installiert sie. Wer Wyrmchime schon hat, muss nichts neu installieren.
+
+## 0.5.0
+
+- **Installer:** Setup für Windows ohne Administratorrechte, DMG für macOS, DEB und RPM für Linux.
 - **Tray und Autostart:** Wyrmchime hat ein Symbol im Tray (macOS: Menüleiste). Beim Schließen des Fensters läuft die App dort weiter, auch mitten im Gespräch. Über das Symbol öffnest und beendest du sie und schaltest im Raum das Mikrofon um. Beides lässt sich unter **Allgemein** ändern: **Beim Schließen im Tray weiterlaufen** ist anfangs an, **Beim Anmelden starten** ist aus. Ein zweiter Start holt das vorhandene Fenster nach vorn. Fehlt dem Linux-Desktop ein Tray, wie bei GNOME ohne Erweiterung, beendet das Schließen die App wie bisher.
 
 ## 0.4.0
@@ -44,7 +55,7 @@ Rust 1.100 (wird über `rust-toolchain.toml` gewählt), C++-Compiler und CMake. 
 cargo build --release --locked    # Windows
 ```
 
-Ein Tag wie `v0.2.0`, passend zur Version in `Cargo.toml`, lässt GitHub Actions die Clients für Windows, macOS und Linux bauen, prüfen und als Release bereitstellen. Die App meldet neue Versionen und tauscht sich auf Knopfdruck selbst aus. Dafür fragt sie beim Start und alle sechs Stunden bei GitHub nach, abschaltbar unter **Allgemein**. Installiert wird nur, was mit dem Schlüssel des Projekts signiert ist (`packaging/updateliste.sh`).
+Ein Tag wie `v0.2.0`, passend zur Version in `Cargo.toml`, lässt GitHub Actions die Clients für Windows, macOS und Linux bauen, prüfen und als Release bereitstellen. Die App meldet neue Versionen und aktualisiert sich auf Knopfdruck. Dafür fragt sie beim Start und alle sechs Stunden bei GitHub nach, abschaltbar unter **Allgemein**. Installiert wird nur, was mit dem Schlüssel des Projekts signiert ist (`packaging/updateliste.sh`).
 
 `build.sh` findet unter Linux auch Opus und SDL2 ohne Entwicklungspakete. Nur der Server ohne Fenster: `cargo build --release --no-default-features --features transcript --locked`. Ohne `--features transcript` fehlt auch die Mitschrift.
 

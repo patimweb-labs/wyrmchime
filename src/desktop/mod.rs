@@ -801,6 +801,11 @@ impl App {
             self.search_update(ctx, true)
         }
         let state = self.updater.state();
+        if state == State::Leave {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         let (icon, color, text) = match &state {
             State::Found(v) if *v != self.later => {
                 (icons::DOWNLOAD, look().gold, tf("Version {} ist da", &[v]))
@@ -813,6 +818,11 @@ impl App {
                     tf("Update wird geladen: {} %", &[&p]),
                 )
             }
+            State::Installing => (
+                icons::DOWNLOAD,
+                look().gold,
+                t("Update wird installiert").to_owned(),
+            ),
             State::Ready => (
                 icons::CHECK,
                 look().mint,

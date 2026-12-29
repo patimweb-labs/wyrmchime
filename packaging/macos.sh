@@ -16,3 +16,10 @@ version=${version%%-*}
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
 codesign --force --deep --sign - "$app"
 ditto -c -k --keepParent "$app" dist/Wyrmchime-macOS.zip
+# Zum Installieren: ein Fenster mit der App und dem Ordner Programme.
+stage=target/dmg
+rm -rf "$stage"
+mkdir -p "$stage"
+cp -R "$app" "$stage/"
+ln -s /Applications "$stage/Applications"
+hdiutil create -quiet -volname Wyrmchime -srcfolder "$stage" -ov -format UDZO dist/Wyrmchime-macOS.dmg

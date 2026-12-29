@@ -1,0 +1,28 @@
+# DEB und RPM. Aufruf aus dem Projektordner mit VERSION in der Umgebung.
+name: wyrmchime
+arch: amd64
+version: ${VERSION}
+maintainer: patimweb <noreply@github.com>
+vendor: patimweb
+description: Sprach- und Videochat für die Spielrunde
+homepage: https://github.com/patimweb-labs/wyrmchime
+license: GPL-3.0-only
+section: net
+contents:
+  - src: target/release/wyrmchime
+    dst: /usr/bin/wyrmchime
+    file_info: { mode: 0755 }
+  - src: packaging/wyrmchime.desktop
+    dst: /usr/share/applications/wyrmchime.desktop
+  - src: assets/icon.png
+    dst: /usr/share/icons/hicolor/512x512/apps/wyrmchime.png
+  - src: LICENSE
+    dst: /usr/share/licenses/wyrmchime/LICENSE
+overrides:
+  deb:
+    depends: ["libc6 (>= 2.39)", libgcc-s1, libstdc++6, libsdl2-2.0-0, libopus0]
+    # Fenster und Bildschirme freigeben, Updates.
+    recommends: [gstreamer1.0-tools, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-x, gstreamer1.0-pipewire, pkexec, xdg-utils]
+  rpm:
+    depends: ["glibc >= 2.39", libgcc, libstdc++, "libSDL2-2.0.so.0()(64bit)", "libopus.so.0()(64bit)"]
+    recommends: [gstreamer1, gstreamer1-plugins-base, gstreamer1-plugins-good, pipewire-gstreamer]

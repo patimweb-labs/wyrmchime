@@ -9,6 +9,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Der Spiegel meldet einen Tag manchmal doppelt.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   audit:
     if: github.server_url == 'https://github.com'
@@ -57,22 +61,46 @@ jobs:
           cargo test --locked --test session session_endurance -- --ignored
           docker compose config -q
           docker compose build
-          d=Wyrmchime-${{ matrix.name }}
-          mkdir -p dist "$d"
-          cp target/release/wyrmchime assets/icon.png packaging/wyrmchime.desktop LICENSE "$d/"
-          cp packaging/linux.sh "$d/einrichten.sh"
-          tar czf "dist/$d.tar.gz" "$d"
-          # Einzeln für die Updates aus der App.
-          cp target/release/wyrmchime "dist/$d"
+          mkdir -p dist
+          export VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          for kind in deb rpm; do
+            docker run --rm -e VERSION -v "$PWD:/w" -w /w goreleaser/nfpm:v2.49.2 \
+              pkg -f packaging/nfpm.yaml -p $kind -t dist/Wyrmchime-Linux.$kind
+          done
+          # Installieren, starten, wieder entfernen.
+          bash packaging/probe.sh dist
+          # Für Updates von Versionen, die ohne Paket eingerichtet sind.
+          cp target/release/wyrmchime "dist/Wyrmchime-${{ matrix.name }}"
       - if: runner.os == 'macOS'
         run: |
           bash packaging/macos.sh
           mv dist/Wyrmchime-macOS.zip "dist/Wyrmchime-${{ matrix.name }}.zip"
+          mv dist/Wyrmchime-macOS.dmg "dist/Wyrmchime-${{ matrix.name }}.dmg"
           rm -r dist/Wyrmchime.app
       - if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          mkdir dist
+          mkdir dist/windows
+          Copy-Item target/release/wyrmchime.exe dist/windows/
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          iscc /Q "/DVersion=$version" packaging\setup.iss
+          if ($LASTEXITCODE) { throw 'Setup' }
+          Remove-Item -Recurse dist/windows
+          # Für Updates von Versionen, die ohne Setup eingerichtet sind.
           Copy-Item target/release/wyrmchime.exe dist/Wyrmchime-${{ matrix.name }}.exe
+          # Installieren, laufen lassen, drüberinstallieren wie ein Update, entfernen.
+          $setup = "$PWD\dist\Wyrmchime-Windows-Setup.exe"
+          $app = "$env:LOCALAPPDATA\Programs\Wyrmchime"
+          foreach ($i in 1, 2) {
+            $p = Start-Process $setup '/SILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru
+            if (-not $p.WaitForExit(120000)) { throw 'Setup hängt' }
+            if ($p.ExitCode) { throw "Setup endet mit $($p.ExitCode)" }
+            if (-not (Test-Path "$app\wyrmchime.exe")) { throw 'Programm fehlt' }
+          }
+          Get-Process wyrmchime -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
+          Start-Sleep 5
+          if (Test-Path "$app\wyrmchime.exe") { throw 'Programm noch da' }
       - uses: actions/upload-artifact@v4
         with:
           name: Wyrmchime-${{ matrix.name }}
