@@ -23,10 +23,12 @@ pub fn init(file: &str) -> Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     }
     let db = Db::open(path)?;
-    db.execute_batch("PRAGMA synchronous=FULL;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE, rights INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS chat(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS chat_room ON chat(room,id);
+ CREATE TABLE IF NOT EXISTS sealed(id INTEGER PRIMARY KEY, room INTEGER NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL);
+ CREATE INDEX IF NOT EXISTS sealed_room ON sealed(room,id);
  CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, uid INTEGER NOT NULL, name TEXT NOT NULL, what TEXT NOT NULL, about TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS links(id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE, label TEXT NOT NULL, maker INTEGER NOT NULL, made INTEGER NOT NULL, ends INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS guests(uid INTEGER PRIMARY KEY, link INTEGER NOT NULL);
@@ -63,7 +65,31 @@ fn key_path() -> Result<PathBuf> {
     fs::create_dir_all(&path)?;
     Ok(path.join("device.key"))
 }
+/// Where this device keeps what it knows about the members of a server. The
+/// certificate in the invitation stands for the server.
+pub fn memory_path(invite: &str) -> Result<PathBuf> {
+    let invite = super::read_invite(invite)?;
+    let sum = ring::digest::digest(&ring::digest::SHA256, &invite[32..]);
+    let dir = key_path()?.with_file_name("keys");
+    fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{}.json", hex::encode(&sum.as_ref()[..16]))))
+}
+/// Replaces the file in one step. Only this user may read it.
+pub fn memory_save(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    let new = path.with_extension("new");
+    let _ = fs::remove_file(&new);
+    super::save(new.to_str().ok_or_else(|| anyhow::anyhow!("path"))?, data)?;
+    fs::rename(new, path)?;
+    Ok(())
+}
 pub fn proof(binding: &[u8], path: Option<PathBuf>) -> Result<Vec<u8>> {
+    let key = device(path)?;
+    let mut msg = key.public_key().as_ref().to_vec();
+    msg.extend_from_slice(key.sign(binding).as_ref());
+    Ok(msg)
+}
+/// The key of this device, made on first use.
+pub fn device(path: Option<PathBuf>) -> Result<Ed25519KeyPair> {
     let path = match path {
         Some(p) => p,
         None => key_path()?,
@@ -76,11 +102,7 @@ pub fn proof(binding: &[u8], path: Option<PathBuf>) -> Result<Vec<u8>> {
             key.as_ref(),
         )?;
     }
-    let key = Ed25519KeyPair::from_pkcs8(&fs::read(path)?)
-        .map_err(|_| anyhow::anyhow!("device.key ungültig"))?;
-    let mut msg = key.public_key().as_ref().to_vec();
-    msg.extend_from_slice(key.sign(binding).as_ref());
-    Ok(msg)
+    Ed25519KeyPair::from_pkcs8(&fs::read(path)?).map_err(|_| anyhow::anyhow!("device.key ungültig"))
 }
 pub fn verify(binding: &[u8], proof: &[u8; 96]) -> Result<i64> {
     let key = &proof[..32];
@@ -156,6 +178,7 @@ pub fn room_delete(id: u8) -> Result<()> {
     tx.execute("DELETE FROM rooms WHERE id=?1", [id])?;
     // The number may belong to a different room one day.
     tx.execute("DELETE FROM chat WHERE room=?1", [id])?;
+    tx.execute("DELETE FROM sealed WHERE room=?1", [id])?;
     tx.commit()?;
     Ok(())
 }
@@ -190,22 +213,50 @@ pub fn chat_read(room: u8, since: i64, count: usize, size: usize) -> Result<Vec<
     out.reverse();
     Ok(out)
 }
+/// A message that only the members can open.
+pub fn sealed_save(id: u32, room: u8, at: i64, data: &[u8]) -> Result<()> {
+    store().db.execute(
+        "INSERT OR REPLACE INTO sealed VALUES(?1,?2,?3,?4)",
+        rusqlite::params![id, room, at, data],
+    )?;
+    Ok(())
+}
+/// The newest since then, oldest first.
+pub fn sealed_read(room: u8, since: i64, count: usize) -> Result<Vec<(u32, Vec<u8>)>> {
+    let s = store();
+    let mut q = s
+        .db
+        .prepare("SELECT id,data FROM sealed WHERE room=?1 AND at>=?2 ORDER BY id DESC LIMIT ?3")?;
+    let mut all = q
+        .query_map(rusqlite::params![room, since, count as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    all.reverse();
+    Ok(all)
+}
 /// The highest number given to a stored message.
 pub fn chat_last() -> u32 {
     let s = store();
-    s.db.query_row("SELECT COALESCE(MAX(id),0) FROM chat", [], |r| r.get(0))
+    s.db.query_row("SELECT MAX(COALESCE((SELECT MAX(id) FROM chat),0),COALESCE((SELECT MAX(id) FROM sealed),0))", [], |r| r.get(0))
         .unwrap_or(0)
 }
 pub fn chat_expire(before: i64) -> Result<()> {
     store()
         .db
         .execute("DELETE FROM chat WHERE at<?1", [before])?;
+    store()
+        .db
+        .execute("DELETE FROM sealed WHERE at<?1", [before])?;
     Ok(())
 }
 fn chat_forget(room: u8) -> Result<()> {
     store()
         .db
         .execute("DELETE FROM chat WHERE room=?1", [room])?;
+    store()
+        .db
+        .execute("DELETE FROM sealed WHERE room=?1", [room])?;
     Ok(())
 }
 

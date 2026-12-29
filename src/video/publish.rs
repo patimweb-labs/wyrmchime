@@ -9,6 +9,7 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+use wyrmchime_e2e::Sealer;
 
 #[derive(Default)]
 struct Control {
@@ -72,6 +73,7 @@ impl Publisher {
         cam: Arc<Slot>,
         live: Live,
         out: Media,
+        sealer: Sealer,
     ) -> Self {
         let control = Arc::new(Control::default());
         let c = control.clone();
@@ -85,7 +87,7 @@ impl Publisher {
                 .into(),
             )
             .spawn(move || {
-                if let Err(e) = run(media, room, &source, &cam, &live, &out, &c) {
+                if let Err(e) = run(media, room, &source, &cam, &live, &out, &sealer, &c) {
                     eprintln!("Wyrmchime · Video: {e:#}");
                 }
             })
@@ -104,6 +106,7 @@ impl Publisher {
         self.0.bps.load(Ordering::Relaxed)
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn run(
     media: u8,
     room: u8,
@@ -111,6 +114,7 @@ fn run(
     cam: &Slot,
     live: &Live,
     out: &Media,
+    sealer: &Sealer,
     c: &Control,
 ) -> Result<()> {
     let settings = || live.lock().unwrap().clone();
@@ -220,7 +224,13 @@ fn run(
             let mut msg = Vec::with_capacity(data.len() + 6);
             msg.extend([12, room, media, is_key as u8]);
             msg.extend(seq.to_be_bytes());
-            msg.extend(data);
+            // Without keys nothing leaves. The others then need a key frame.
+            let Some(sealed) = sealer.seal(&msg[1..], &data) else {
+                (key, held) = (true, true);
+                next = now + Duration::from_millis(100);
+                break;
+            };
+            msg.extend(sealed);
             if !is_key {
                 size = (size * 7 + msg.len()) / 8;
             }

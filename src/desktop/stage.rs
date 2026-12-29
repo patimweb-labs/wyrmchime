@@ -85,6 +85,9 @@ fn floating(ui: &mut Ui, at: Pos2, icon: &str, label: &str) -> bool {
     let mut over = ui.new_child(UiBuilder::new().max_rect(r));
     over.add(icon_btn(icon, label, Tone::Ghost)).clicked()
 }
+/// Nobody should agree without knowing what it means.
+const TRANSCRIPT_KEY: &str = "Für die Mitschrift bekommt der Server den Schlüssel deiner Stimme und hört sie unverschlüsselt. Chat und Bilder bleiben geschützt.";
+
 impl App {
     /// Everything there is to see, the shared screen first.
     fn visible(&self) -> Vec<Source> {
@@ -712,12 +715,13 @@ impl App {
                         .wrap(),
                     );
                 });
+                hint(ui, TRANSCRIPT_KEY);
                 ui.horizontal(|ui| {
                     if ui
                         .add(btn(icons::CHECK, "Zustimmen", Tone::Primary))
                         .clicked()
                     {
-                        self.session.act(Action::Send(vec![23, 1]))
+                        self.session.act(Action::Agree(true))
                     }
                     if ui
                         .add(btn(icons::X, "Nicht mitschreiben", Tone::Plain))
@@ -753,6 +757,7 @@ impl App {
                     return;
                 }
                 hint(ui, "Der Server schreibt mit, wer was sagt: jede Stimme einzeln, mit Namen und Uhrzeit. Nur wer zustimmt, wird mitgeschrieben. Nichts davon wird auf dem Server gespeichert.");
+                hint(ui, TRANSCRIPT_KEY);
                 ui.add_space(6.);
                 if ui
                     .add_enabled(allowed, btn(icons::CAPTIONS, "Mitschrift starten", Tone::Primary))
@@ -819,8 +824,9 @@ impl App {
             let mut on = self.agrees();
             if switch(ui, &mut on, "Meine Stimme mitschreiben").changed() {
                 self.declined = !on;
-                self.session.act(Action::Send(vec![23, on as u8]))
+                self.session.act(Action::Agree(on))
             }
+            hint(ui, TRANSCRIPT_KEY);
         }
         ScrollArea::vertical()
             .id_salt("transcript")
@@ -834,6 +840,7 @@ impl App {
                 let mut before = 0;
                 for l in &self.v.lines {
                     let m = session::Message {
+                        open: false,
                         kind: Kind::Room,
                         uid: l.uid,
                         name: l.name.clone(),

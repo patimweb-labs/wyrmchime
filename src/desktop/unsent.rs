@@ -50,6 +50,13 @@ impl Outbox {
             self.all.remove(i);
         }
     }
+    /// There were no keys to seal it with.
+    pub fn fail(&mut self, uid: i64, text: &str) {
+        let hit = |p: &&mut Unsent| !p.failed && p.uid == uid && p.text == text;
+        if let Some(p) = self.all.iter_mut().find(hit) {
+            p.failed = true
+        }
+    }
     pub fn lost(&mut self) {
         for p in &mut self.all {
             p.failed = true

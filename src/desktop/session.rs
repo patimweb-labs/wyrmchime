@@ -49,6 +49,8 @@ pub struct Profile {
     pub overlay: usize,
     /// Tell about messages while another window is active.
     pub notify: bool,
+    /// Show links of the own messages to the server, which fetches a preview.
+    pub previews: bool,
     /// Always the pointer of the system.
     pub plain_pointer: bool,
     /// Closing the window leaves the app running.
@@ -73,6 +75,7 @@ impl Default for Profile {
             updates: true,
             overlay: 0,
             notify: true,
+            previews: false,
             plain_pointer: false,
             tray: true,
             tray_known: false,
@@ -121,6 +124,8 @@ pub struct Message {
     pub id: u32,
     pub card: Option<Card>,
     pub reactions: Vec<(String, Vec<i64>)>,
+    /// From before messages were sealed: the server could read it.
+    pub open: bool,
 }
 impl Message {
     /// Empty for today.
@@ -134,6 +139,8 @@ pub struct Shared {
     pub token: Token,
     pub name: String,
     pub size: u64,
+    /// Opens it. GIFs come from the server and have none.
+    pub key: Option<wyrmchime_e2e::media::Key>,
 }
 impl Shared {
     /// Small pictures appear right in the chat.
@@ -164,6 +171,14 @@ pub struct View {
     /// Own messages the server has not returned yet.
     pub outbox: super::unsent::Outbox,
     pub ready: bool,
+    /// The keys of the room are there.
+    pub sealed: bool,
+    /// Older messages this device has no key for.
+    pub locked: usize,
+    /// What is known about the devices of the others.
+    pub who: BTreeMap<i64, wyrmchime_e2e::Who>,
+    /// The safety number somebody asked for.
+    pub number: Option<(i64, String)>,
     pub connecting: bool,
     /// The connection broke and is being made again.
     pub lost: bool,
@@ -232,7 +247,7 @@ pub struct View {
     pub effects: Vec<(Instant, u8, u8, String)>,
 }
 impl View {
-    fn post(&mut self, kind: Kind, from: u8, text: String) {
+    pub(super) fn post(&mut self, kind: Kind, from: u8, text: String) {
         if self.chat.len() >= 160 {
             self.chat.pop_front();
         }
@@ -245,17 +260,17 @@ impl View {
             uid: person.map_or(0, |p| p.uid),
             name: person.map_or_else(|| "?".into(), |p| p.name.clone()),
             text,
-            time: jiff::Zoned::now().strftime("%H:%M").to_string(),
+            time: clock(None),
             file: None,
             id: 0,
             card: None,
             reactions: vec![],
+            open: false,
         });
     }
     /// What was written before, or while the connection was lost.
     fn history(&mut self, all: Vec<wyrmchime::net::identity::Written>) {
         let newest = self.chat.iter().map(|m| m.id).max().unwrap_or(0);
-        let today = jiff::Zoned::now().date();
         let own = self.people.get(&self.me).map(|p| p.uid);
         for (id, uid, name, at, text) in all {
             if id <= newest {
@@ -264,38 +279,52 @@ impl View {
             if Some(uid) == own {
                 self.outbox.in_history(self.room, &text)
             }
-            let at = jiff::Timestamp::from_second(at)
-                .unwrap_or_default()
-                .to_zoned(jiff::tz::TimeZone::system());
-            let form = if at.date() == today {
-                "%H:%M"
-            } else {
-                "%d.%m. %H:%M"
-            };
-            if self.chat.len() >= 160 {
-                self.chat.pop_front();
-            }
-            self.chat.push_back(Message {
+            // Dice were never a secret.
+            let open = wyrmchime::dice::read(&text).is_none();
+            self.place(Message {
                 kind: Kind::Room,
                 uid,
                 name,
                 text,
-                time: at.strftime(form).to_string(),
+                time: clock(Some(at)),
                 file: None,
                 id,
                 card: None,
                 reactions: vec![],
+                open,
             });
         }
     }
-    fn number(&mut self, n: &[u8]) {
-        if let (Some(m), Ok(n)) = (self.chat.back_mut(), n.try_into()) {
-            m.id = u32::from_be_bytes(n)
+    /// Puts it where it belongs: older ones may be opened later.
+    pub(super) fn place(&mut self, m: Message) {
+        if self.chat.iter().any(|c| c.id == m.id) {
+            return;
+        }
+        let after = self.chat.iter().rposition(|c| c.id != 0 && c.id < m.id);
+        let newer = self.chat.iter().any(|c| c.id > m.id);
+        match after {
+            _ if !newer => self.chat.push_back(m),
+            Some(i) => self.chat.insert(i + 1, m),
+            None => self.chat.push_front(m),
+        }
+        if self.chat.len() > 160 {
+            self.chat.pop_front();
         }
     }
-    fn find(&mut self, n: &[u8]) -> Option<&mut Message> {
-        let id = u32::from_be_bytes(n.try_into().ok()?);
-        self.chat.iter_mut().rev().find(|m| m.id == id)
+    pub(super) fn find(&mut self, id: u32) -> Option<&mut Message> {
+        self.chat.iter_mut().rev().find(|m| m.id == id && id != 0)
+    }
+    pub(super) fn slot_of(&self, uid: i64) -> Option<u8> {
+        self.people.iter().find(|p| p.1.uid == uid).map(|p| *p.0)
+    }
+    /// Forgets downloads whose message has scrolled away.
+    pub(super) fn tidy_downloads(&mut self) {
+        let chat = &self.chat;
+        let shown = |t: &Token| {
+            chat.iter()
+                .any(|m| m.file.as_ref().is_some_and(|f| f.token == *t))
+        };
+        self.downloads.retain(|t, _| shown(t));
     }
     pub fn display(&self, id: u8) -> String {
         self.people
@@ -332,10 +361,16 @@ impl View {
     }
 }
 impl Destination {
-    fn valid(self, v: &View) -> bool {
+    pub(super) fn slot(self) -> u8 {
+        self.slot
+    }
+    pub(super) fn uid(self) -> i64 {
+        self.uid
+    }
+    pub(super) fn valid(self, v: &View) -> bool {
         v.ready && !v.lost && self.uid >= 0 && self == v.destination(self.slot)
     }
-    fn wrap(self, v: &View, message: Vec<u8>) -> Vec<u8> {
+    pub(super) fn wrap(self, v: &View, message: Vec<u8>) -> Vec<u8> {
         if !v.scoped {
             return message;
         }
@@ -371,6 +406,14 @@ pub enum Action {
     Hold(bool),
     /// Whether to tell about new messages: not while the window is active.
     Tell(bool),
+    Previews(bool),
+    /// The same emoji again takes it back.
+    React(u32, String),
+    /// Let the server hear the own voice for the transcript.
+    Agree(bool),
+    /// Calculate the safety number, and say whether it was compared.
+    Number(i64),
+    Check(i64, bool),
     /// Wait for the next key. 0 stops waiting.
     Record(u32),
     Apply(Settings),
@@ -435,14 +478,15 @@ impl Session {
         let _ = self.tx.send(a);
     }
 }
-struct Call {
+pub(super) struct Call {
+    pub(super) safe: super::sealed::Safe,
     net: Option<Network>,
     engine: Option<Engine>,
     cap: Option<Capture>,
     /// Files that wait, the one the server was asked about, and its number.
     sound: Option<Arc<dyn Source>>,
     files: VecDeque<(PathBuf, Destination)>,
-    offered: Option<(PathBuf, String, u64, Instant)>,
+    offered: Option<(PathBuf, String, u64, Instant, Destination)>,
     number: u8,
     camera: Option<Camera>,
     /// Pictures of the camera and of the screen, shared with their threads.
@@ -456,8 +500,8 @@ struct Call {
     /// Camera switched on here, but not yet confirmed by the server.
     asked: Option<Instant>,
     retry: Instant,
-    v: View,
-    profile: Profile,
+    pub(super) v: View,
+    pub(super) profile: Profile,
     held: bool,
     keys: Keys,
     /// The key is down, and when that was last checked.
@@ -479,7 +523,7 @@ struct Back {
     muted: bool,
 }
 impl Call {
-    fn send(&self, d: Vec<u8>) {
+    pub(super) fn send(&self, d: Vec<u8>) {
         if let Some(n) = &self.net {
             n.send(1, d)
         }
@@ -529,9 +573,11 @@ impl Call {
         let Some(out) = self.net.as_ref().and_then(|n| n.media(1)) else {
             return;
         };
+        let sealers = [SCREEN, CAM].map(|m| self.picture_sealer(m).unwrap_or_default());
         let start = |media, slot: &Arc<Slot>| {
             let (slot, face, live) = (slot.clone(), self.face.clone(), self.live.clone());
-            Publisher::start(media, self.v.room, slot, face, live, out.clone())
+            let sealer = sealers[media as usize].clone();
+            Publisher::start(media, self.v.room, slot, face, live, out.clone(), sealer)
         };
         let confirmed = self
             .v
@@ -589,7 +635,7 @@ impl Call {
             self.send(vec![19, id, media])
         }
     }
-    fn unsent(&mut self, name: &str) {
+    pub(super) fn unsent(&mut self, name: &str) {
         self.v
             .post(Kind::System, 0, format!("Datei nicht gesendet: {name}"))
     }
@@ -612,7 +658,7 @@ impl Call {
                 self.unsent(&name)
             }
         }
-        if let Some((_, name, _, at)) = &self.offered {
+        if let Some((_, name, _, at, _)) = &self.offered {
             if at.elapsed() < Duration::from_secs(10) {
                 return;
             }
@@ -639,11 +685,11 @@ impl Call {
             self.unsent(&name);
             return;
         }
-        let mut m = vec![24, self.number, to.slot];
-        m.extend(size.to_be_bytes());
-        m.extend(name.as_bytes());
-        self.send(to.wrap(&self.v, m));
-        self.offered = Some((path, name, size, Instant::now()));
+        // The server learns how long it is, but not what and for whom.
+        let mut m = vec![24, self.number];
+        m.extend(wyrmchime_e2e::media::sealed_size(size).to_be_bytes());
+        self.send(m);
+        self.offered = Some((path, name, size, Instant::now(), to));
     }
     /// Pending actions belong to one room and connection only.
     fn invalidate_room(&mut self) {
@@ -677,6 +723,8 @@ impl Call {
         self.engine = None;
         self.held = false;
         self.requested = false;
+        self.safe = Default::default();
+        self.v.sealed = false;
         self.v.lost = true;
         self.v.me = 0;
         self.v.people.clear();
@@ -728,6 +776,7 @@ impl Call {
         self.engine = None;
         self.held = false;
         self.requested = false;
+        self.safe = Default::default();
         self.v = View {
             generation: self.v.generation,
             muted: true,
@@ -817,17 +866,33 @@ impl Call {
                 self.send([&[3, LOBBY][..], name].concat())
             }
             Leave => self.disconnect(),
-            Send(d) => self.send(d),
+            Send(d) => {
+                if d == [22, 1] {
+                    // Whoever starts it agrees to it.
+                    self.safe.starter = true
+                }
+                self.send(d)
+            }
+            Previews(b) => self.profile.previews = b,
+            React(id, emoji) => self.react(id, emoji),
+            Agree(b) => self.agree(b),
+            Number(uid) => self.look_up(uid),
+            Check(uid, good) => self.check(uid, good),
             Chat(to, msg) => {
                 if to.valid(&self.v) {
                     let text = match msg.as_slice() {
                         [4, text @ ..] | [15, _, text @ ..] => std::str::from_utf8(text).ok(),
                         _ => None,
                     };
-                    if let Some(text) = text {
-                        self.v.outbox.add(self.v.room, to.uid, text)
+                    match (text.map(str::to_owned), msg.first()) {
+                        (Some(text), _) => self.write(to, &text),
+                        // The server fetches it and tells only this app.
+                        (_, Some(31)) => {
+                            self.safe.gifs.push_back(to);
+                            self.send(msg)
+                        }
+                        _ => (),
                     }
-                    self.send(to.wrap(&self.v, msg))
                 } else {
                     self.v.post(
                         Kind::System,
@@ -863,8 +928,11 @@ impl Call {
                 if self.v.previews.contains_key(&token) {
                     return;
                 }
+                let mut files = self.v.chat.iter().filter_map(|m| m.file.as_ref());
+                let key = files.find(|f| f.token == token).and_then(|f| f.key.clone());
                 let net = self.net.as_ref();
-                if let Some(t) = net.and_then(|n| n.transfer(token, size, Job::Download(None))) {
+                if let Some(t) = net.and_then(|n| n.transfer(token, size, Job::Download(None, key)))
+                {
                     self.v.previews.insert(token, t);
                 }
             }
@@ -881,7 +949,7 @@ impl Call {
                 self.rest();
             }
             Save(f, path) => {
-                let job = Job::Download(Some(path));
+                let job = Job::Download(Some(path), f.key.clone());
                 if let Some(t) = self
                     .net
                     .as_ref()
@@ -983,7 +1051,11 @@ impl Call {
                 if to == 0 {
                     self.v.whisper = 0
                 } else if to != self.v.me && self.v.people.contains_key(&to) {
+                    // Quiet until it is certain that only this person hears it.
                     self.v.whisper = to;
+                    if !self.begin_whisper(to) {
+                        self.end_whisper()
+                    }
                 }
             }
             Share(b) => {
@@ -1059,7 +1131,7 @@ impl Call {
         let before = self.v.chat.back().map(|m| m.id);
         self.take(msg, sys);
         let new = before != self.v.chat.back().map(|m| m.id);
-        if matches!(kind, 4 | 15 | 25) && new {
+        if matches!(kind, 4 | 15 | 42) && new {
             self.tell()
         }
     }
@@ -1094,12 +1166,15 @@ impl Call {
                 && self.v.room == d[1] & !WHISPER
                 && self.v.people.contains_key(&d[0]) =>
             {
+                let Some(sound) = self.open_voice(d) else {
+                    return;
+                };
                 if d[1] & WHISPER != 0 {
                     self.v.whispers.insert(d[0], Instant::now());
                 }
                 self.v.speaking.insert(d[0], Instant::now());
                 if let Some(e) = &mut self.engine {
-                    let _ = e.receive(d[0], u16::from_be_bytes([d[2], d[3]]), &d[4..]);
+                    let _ = e.receive(d[0], u16::from_be_bytes([d[2], d[3]]), &sound);
                 }
             }
             3 if d.len() > 2 => {
@@ -1122,6 +1197,7 @@ impl Call {
                     }
                     self.state();
                     self.receive();
+                    self.arm();
                 }
                 if d[0] == self.v.me && self.v.room != d[1] {
                     self.invalidate_room();
@@ -1174,25 +1250,18 @@ impl Call {
                         self.stop_camera();
                     }
                     self.v.people.insert(d[0], person);
+                    if d[0] == self.v.me {
+                        self.settle()
+                    } else {
+                        self.gathered()
+                    }
                 }
             }
-            4 if d.len() > 5 => {
-                if d[0] == self.v.me {
-                    self.v.outbox.arrived(0, &text(&d[5..]))
-                }
-                self.v.post(Kind::Room, d[0], text(&d[5..]));
-                self.v.number(&d[1..5]);
-            }
+            kind @ (4 | 15 | 41 | 43 | 44) => self.sealed(kind, d),
+            42 if d.len() > 6 => self.rolled(d),
             26 if d.len() > 4 => {
-                if let (Some(m), Ok(card)) = (self.v.find(&d[..4]), serde_json::from_slice(&d[4..]))
-                {
-                    m.card = Some(card)
-                }
-            }
-            27 if d.len() > 4 => {
-                if let (Some(m), Ok(all)) = (self.v.find(&d[..4]), serde_json::from_slice(&d[4..]))
-                {
-                    m.reactions = all
+                if let Ok(card) = serde_json::from_slice(&d[4..]) {
+                    self.found(u32::from_be_bytes(d[..4].try_into().unwrap()), card)
                 }
             }
             28 if d.len() > 1 => {
@@ -1245,6 +1314,7 @@ impl Call {
                 }
                 self.v.whispers.remove(&d[0]);
                 self.v.people.remove(&d[0]);
+                self.gathered();
                 self.viewer.forget((d[0], CAM));
                 self.v.gains.remove(&d[0]);
                 self.v.speaking.remove(&d[0]);
@@ -1303,7 +1373,9 @@ impl Call {
                 };
                 if wanted {
                     let seq = u16::from_be_bytes([d[4], d[5]]);
-                    self.viewer.push(source, d[3] & 1 != 0, seq, &d[6..])
+                    if let Some(picture) = self.open_picture(d) {
+                        self.viewer.push(source, d[3] & 1 != 0, seq, &picture)
+                    }
                 }
             }
             19 if d.len() == 2 => {
@@ -1320,7 +1392,12 @@ impl Call {
                 if d[0] == 1 && self.v.transcript != 1 {
                     self.v.lines.clear();
                 }
-                self.v.transcript = d[0]
+                self.v.transcript = d[0];
+                match d[0] {
+                    1 if std::mem::take(&mut self.safe.starter) => self.agree(true),
+                    1 => (),
+                    _ => self.agree(false),
+                }
             }
             23 => {
                 if let Ok((uid, name, start, text)) = serde_json::from_slice(d) {
@@ -1343,55 +1420,32 @@ impl Call {
                     self.v.rooms = r;
                 }
             }
-            15 if d.len() > 6 => {
-                if d[0] == self.v.me {
-                    let uid = self.v.people.get(&d[1]).map_or(0, |p| p.uid);
-                    self.v.outbox.arrived(uid, &text(&d[6..]))
-                }
-                let (kind, who) = if d[0] == self.v.me {
-                    (Kind::PrivateTo, d[1])
-                } else {
-                    (Kind::PrivateFrom, d[0])
-                };
-                self.v.post(kind, who, text(&d[6..]));
-                self.v.number(&d[2..6]);
-            }
             24 if d.first() == Some(&self.number) => {
-                let Some((path, name, size, _)) = self.offered.take() else {
+                let Some((path, name, size, _, to)) = self.offered.take() else {
                     return;
                 };
                 // Without a token the server has already said why not.
                 if let Ok(token) = d[1..].try_into() {
+                    let Ok(key) = super::sealed::file_key() else {
+                        return self.unsent(&name);
+                    };
+                    let parcel = super::sealed::Parcel {
+                        to,
+                        name: name.clone(),
+                        size,
+                        key: key.clone(),
+                    };
+                    self.safe.parcels.push((token, parcel));
                     let net = self.net.as_ref();
                     self.v.upload = net
-                        .and_then(|n| n.transfer(token, size, Job::Upload(path)))
+                        .and_then(|n| n.transfer(token, size, Job::Upload(path, key)))
                         .map(|t| (name, t, 0));
                 }
             }
-            25 if d.len() > 30 => {
-                let (kind, who) = if d[1] == 0 {
-                    (Kind::Room, d[0])
-                } else if d[0] == self.v.me {
-                    (Kind::PrivateTo, d[1])
-                } else {
-                    (Kind::PrivateFrom, d[0])
-                };
-                let f = Shared {
-                    token: d[6..22].try_into().unwrap(),
-                    size: u64::from_be_bytes(d[22..30].try_into().unwrap()),
-                    name: files::clean_name(&text(&d[30..])),
-                };
-                self.v.post(kind, who, String::new());
-                self.v.number(&d[2..6]);
-                if let Some(m) = self.v.chat.back_mut() {
-                    m.file = Some(f)
-                }
-                let chat = &self.v.chat;
-                let shown = |t: &Token| {
-                    chat.iter()
-                        .any(|m| m.file.as_ref().is_some_and(|f| f.token == *t))
-                };
-                self.v.downloads.retain(|t, _| shown(t));
+            25 if d.len() >= 24 => {
+                let token = d[..16].try_into().unwrap();
+                let size = u64::from_be_bytes(d[16..24].try_into().unwrap());
+                self.delivered(token, size, files::clean_name(&text(&d[24..])))
             }
             255 if d.len() == 2 => {
                 self.v.rtt = d[0];
@@ -1407,6 +1461,7 @@ impl Call {
         let mut finished = false;
         self.v.outbox.tidy();
         self.come_back();
+        self.turn_keys();
         for _ in 0..96 {
             let Some(m) = self.net.as_mut().and_then(Network::poll) else {
                 break;
@@ -1455,14 +1510,12 @@ impl Call {
             match result {
                 Ok(packets) => {
                     for payload in packets {
-                        let mut msg = match self.v.whisper {
-                            0 => vec![2, self.v.room],
-                            to => vec![2, self.v.room | WHISPER, to],
-                        };
-                        msg.extend(self.sequence.to_be_bytes());
-                        msg.extend(payload);
+                        let seq = self.sequence.to_be_bytes();
                         self.sequence = self.sequence.wrapping_add(1);
-                        self.send(msg)
+                        // Without keys silence, never an open voice.
+                        if let Some(m) = self.seal_voice(seq, &payload) {
+                            self.send(m)
+                        }
                     }
                 }
                 Err(e) => {
@@ -1478,6 +1531,18 @@ impl Call {
             self.rest()
         }
     }
+}
+/// Time of a message, with the day unless it is from today.
+pub(super) fn clock(at: Option<i64>) -> String {
+    let now = jiff::Zoned::now();
+    let at = at.and_then(|t| jiff::Timestamp::from_second(t).ok());
+    let at = at.map_or(now.clone(), |t| t.to_zoned(jiff::tz::TimeZone::system()));
+    let form = if at.date() == now.date() {
+        "%H:%M"
+    } else {
+        "%d.%m. %H:%M"
+    };
+    at.strftime(form).to_string()
 }
 pub(super) fn notify(title: String, text: String) {
     // Linux desktops read this as HTML.
@@ -1511,6 +1576,7 @@ fn worker(
     let sdl = sdl2::init().ok();
     let sys = sdl.as_ref().and_then(|s| s.audio().ok());
     let mut call = Call {
+        safe: Default::default(),
         net: None,
         engine: None,
         cap: None,

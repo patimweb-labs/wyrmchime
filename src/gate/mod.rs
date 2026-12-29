@@ -2,7 +2,7 @@
 //! TCP. A proxy in front of it adds HTTPS. Behind the login a browser is a
 //! member like any other, so all rules stay in `server.rs`.
 use crate::net::{files, identity, Budget, Link, Links, Media, Pending, Wire};
-use crate::net::{CONTROL_QUEUE, FRAMES, LIMIT, MAX_FRAME, MEDIA_BURST, MEDIA_RATE};
+use crate::net::{limit, CONTROL_QUEUE, FRAMES, LIMIT, MAX_FRAME, MEDIA_BURST, MEDIA_RATE};
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     body::Body,
@@ -30,7 +30,8 @@ struct Gate {
     pending: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 /// Only this page's own files, and nobody may put it into a frame.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; \
+const POLICY: &str =
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; \
     img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; \
     manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -269,7 +270,7 @@ async fn session(mut ws: WebSocket, g: Gate, pending: Pending) -> Result<()> {
                             break;
                         }
                     }
-                    3..=254 if m.len() <= LIMIT => {
+                    3..=254 if m.len() <= limit(kind) => {
                         while !control.take(1.) {
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }

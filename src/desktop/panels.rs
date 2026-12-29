@@ -4,6 +4,7 @@ use wyrmchime::server::{
     room_lock, Guest, Room, ACTIONS, AGREES, CAMERA, LOBBY, NO_COUNCIL, NO_GAME, NO_VIDEO, ROLES,
     SCRIBES, SILENT,
 };
+use wyrmchime_e2e::Trust;
 
 const DEFAULT: &str = "Systemstandard";
 const DOCK: f32 = 72.;
@@ -761,12 +762,24 @@ impl App {
         // Status symbols from the right, so the name gets what is left.
         // Ends where the numbers of the rooms end.
         let mut x = rect.right() - 19.;
+        let who = self.v.who.get(&p.uid).filter(|_| id != self.v.me);
+        let trust = who.map(|w| w.trust);
         let gone = p.state & 4 != 0;
         for (show, icon, color) in [
             (
                 self.in_call() && p.state & 2 != 0,
                 icons::HEADPHONE_OFF,
                 look().red,
+            ),
+            (
+                trust == Some(Trust::Changed),
+                icons::CIRCLE_ALERT,
+                look().red,
+            ),
+            (
+                trust == Some(Trust::Checked),
+                icons::SHIELD_CHECK,
+                look().mint,
             ),
             (p.rights & MUTE != 0, icons::BAN, look().red),
             (
@@ -805,6 +818,8 @@ impl App {
             room,
             &if id == self.v.me {
                 format!("{} ({})", p.name, t("Du"))
+            } else if who.is_some_and(|w| w.trust != Trust::Outside && !w.app) {
+                format!("{} · Browser", p.name)
             } else {
                 p.name.clone()
             },
@@ -894,7 +909,11 @@ impl App {
                     "Video gesendet: {} kbit/s",
                     &[&(self.v.video_rate / 1000).to_string()]
                 ),
-                t("Verschlüsselt bis zum Server")
+                t(if self.v.sealed {
+                    "Ende-zu-Ende verschlüsselt"
+                } else {
+                    "Schlüssel werden ausgetauscht …"
+                })
             ));
     }
     fn share_card(&mut self, ui: &mut Ui) {
@@ -1055,6 +1074,11 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.;
+                if self.v.locked > 0 {
+                    let n = self.v.locked.to_string();
+                    let text = tf("{} ältere Nachrichten sind verschlüsselt und auf diesem Gerät nicht lesbar.", &[&n]);
+                    hint(ui, &text);
+                }
                 let mut before: Option<&session::Message> = None;
                 let chat = std::mem::take(&mut self.v.chat);
                 for m in &chat {
@@ -1297,7 +1321,7 @@ impl App {
                         .color(look().gold),
                 );
                 if ui.available_width() > 320. {
-                    hint(ui, "· nur ihr beide und der Serverbetreiber");
+                    hint(ui, "· nur ihr beide könnt sie lesen");
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -1520,6 +1544,11 @@ impl App {
                 switch(ui, &mut self.profile.effects, "Effekte im Fenster zeigen");
                 ui.add_space(4.);
                 switch(ui, &mut self.profile.notify, "Neue Nachrichten melden");
+                ui.add_space(4.);
+                let label = "Vorschau für meine Links (der Server sieht den Link)";
+                if switch(ui, &mut self.profile.previews, label).changed() {
+                    self.session.act(Action::Previews(self.profile.previews));
+                }
                 ui.add_space(4.);
                 self.life_settings(ui);
                 ui.add_space(4.);
@@ -1826,6 +1855,7 @@ impl App {
                         token,
                         name: format!("wyrmchime-{day}.wcb"),
                         size,
+                        key: None,
                     },
                 );
             }
@@ -2161,6 +2191,7 @@ impl App {
                         return;
                     }
                     if room == self.v.room {
+                        self.safety(ui, &p);
                         let mut g = self.v.gains.get(&id).copied().unwrap_or(1.);
                         let v = format!("{:.0} %", g * 100.);
                         if slide(ui, "Lautstärke bei dir", v, Slider::new(&mut g, 0.0..=2.0))
@@ -2209,6 +2240,62 @@ impl App {
         } else if close {
             self.dialog = Dialog::None
         }
+    }
+    /// Whether it is really this person, and nobody in between.
+    fn safety(&mut self, ui: &mut Ui, p: &Person) {
+        let Some(who) = self.v.who.get(&p.uid).cloned() else {
+            return;
+        };
+        let w = ui.available_width();
+        let (icon, color, text) = match who.trust {
+            Trust::Outside => {
+                hint(ui, "Noch ohne Schlüssel, liest nicht mit.");
+                return;
+            }
+            Trust::Checked => (icons::SHIELD_CHECK, look().mint, "Geprüft"),
+            Trust::Changed => (
+                icons::CIRCLE_ALERT,
+                look().red,
+                "Achtung: Das ist ein anderes Gerät als bisher.",
+            ),
+            _ => (icons::SHIELD, look().dim, "Noch nicht geprüft"),
+        };
+        ui.horizontal(|ui| {
+            icon_label(ui, icon, 15., color);
+            ui.label(RichText::new(t("Sicherheitsnummer")).font(bold(13.5)));
+            ui.add(Label::new(RichText::new(t(text)).size(13.).color(color)).wrap());
+        });
+        match &self.v.number {
+            Some((uid, n)) if *uid == p.uid => {
+                let groups: Vec<_> = n.split_whitespace().collect();
+                for line in groups.chunks(4) {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(line.join("  ")).monospace().size(15.))
+                    });
+                }
+            }
+            _ => {
+                self.session.act(Action::Number(p.uid));
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+            }
+        }
+        hint(ui, "Vergleicht die Nummer über einen anderen Weg, am besten persönlich. Ist sie bei beiden gleich, liest niemand mit.");
+        if !who.app {
+            hint(ui, "Im Browser: Der Schutz vor dem Serverbetreiber ist schwächer, weil er die Seite selbst ausliefert.");
+        }
+        let checked = who.trust == Trust::Checked;
+        let (label, tone) = if checked {
+            ("Prüfung zurücknehmen", Tone::Plain)
+        } else {
+            ("Als geprüft markieren", Tone::On)
+        };
+        if ui
+            .add(btn(icons::SHIELD_CHECK, label, tone).width(w))
+            .clicked()
+        {
+            self.session.act(Action::Check(p.uid, !checked))
+        }
+        ui.add_space(8.);
     }
     /// The server checks every one of these again.
     fn moderation(&mut self, ui: &mut Ui, id: u8, room: u8, p: &Person, rank: i32) {
@@ -2417,6 +2504,14 @@ pub fn message(ui: &mut Ui, m: &session::Message, head: bool, more: &mut dyn FnM
                                     .size(11.5)
                                     .color(look().dim.gamma_multiply(0.8)),
                             );
+                            if m.open {
+                                let r = ui
+                                    .scope(|ui| icon_label(ui, icons::EYE, 12., look().dim))
+                                    .response;
+                                r.on_hover_text(t(
+                                    "Vor der Verschlüsselung geschrieben, der Server konnte es lesen",
+                                ));
+                            }
                         });
                     }
                     if !m.text.is_empty() {

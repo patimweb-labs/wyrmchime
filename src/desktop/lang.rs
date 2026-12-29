@@ -118,6 +118,7 @@ mod tests {
             include_str!("stage.rs"),
             include_str!("widgets.rs"),
             include_str!("session.rs"),
+            include_str!("sealed.rs"),
             include_str!("../server.rs"),
             include_str!("../update.rs"),
             include_str!("../net/mod.rs"),

@@ -4,6 +4,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use tokio::fs as disk;
+use wyrmchime_e2e::media::{self, FileOpener, FileSealer, Key, PIECE, TAG};
 
 /// Random and only told to those who may have the file: whoever knows it may load.
 pub type Token = [u8; 16];
@@ -72,7 +73,8 @@ impl Store {
         if self.each == 0 {
             return Err("Dateien sind auf diesem Server ausgeschaltet.".into());
         }
-        if e.size > self.each {
+        // Sealed files are a little larger than their content.
+        if e.size > media::sealed_size(self.each) {
             let mb = self.each / 1_000_000;
             return Err(format!("Datei zu groß. Grenze: {mb} MB"));
         }
@@ -404,9 +406,10 @@ impl Transfer {
     }
 }
 pub enum Job {
-    Upload(PathBuf),
-    /// To this file, or into memory.
-    Download(Option<PathBuf>),
+    /// Sealed with this key on the way. The size is that of the content.
+    Upload(PathBuf, Key),
+    /// To this file, or into memory. GIFs of the server have no key.
+    Download(Option<PathBuf>, Option<Key>),
 }
 pub(super) fn start(
     rt: &tokio::runtime::Handle,
@@ -429,19 +432,49 @@ pub(super) fn start(
     rt.spawn(async move {
         let t = guard.0.clone();
         let result = match job {
-            Job::Upload(path) => upload(&c, token, size, &path, &t).await,
-            Job::Download(to) => download(&c, token, size, to.as_deref(), &t).await,
+            Job::Upload(path, key) => upload(&c, token, size, &path, &key, &t).await,
+            Job::Download(to, key) => {
+                download(&c, token, size, to.as_deref(), key.as_ref(), &t).await
+            }
         };
         guard.1 = result.is_ok();
         drop(guard);
     });
     t
 }
-async fn upload(c: &Connection, token: Token, size: u64, path: &Path, t: &Transfer) -> Result<()> {
+async fn upload(
+    c: &Connection,
+    token: Token,
+    size: u64,
+    path: &Path,
+    key: &Key,
+    t: &Transfer,
+) -> Result<()> {
     let mut file = disk::File::open(path).await?;
     let (mut out, mut input) = c.open_bi().await?;
     out.write_all(&[&[1][..], &token].concat()).await?;
-    if let Err(e) = pour(c, &mut file, &mut out, size, |n| t.step(n)).await {
+    let sent = async {
+        let _ = out.set_priority(-20);
+        let mut pace = Pace::new(c);
+        let mut seal = FileSealer::new(key);
+        let mut buf = vec![0; PIECE];
+        let mut done = 0;
+        while done < size {
+            let n = PIECE.min((size - done) as usize);
+            file.read_exact(&mut buf[..n]).await?;
+            done += n as u64;
+            let sealed = seal.piece(&buf[..n], done == size)?;
+            for part in sealed.chunks(CHUNK) {
+                pace.wait(c, part.len()).await;
+                timeout(IDLE, out.write_all(part)).await??;
+            }
+            ensure!(t.step(done), "cancelled");
+        }
+        out.finish()?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = sent {
         let _ = out.reset(0u32.into());
         return Err(e);
     }
@@ -455,13 +488,16 @@ async fn download(
     token: Token,
     size: u64,
     to: Option<&Path>,
+    key: Option<&Key>,
     t: &Transfer,
 ) -> Result<()> {
+    let wire = key.map_or(size, |_| media::sealed_size(size));
+    let mut open = key.map(FileOpener::new);
     let (mut out, mut input) = c.open_bi().await?;
     out.write_all(&[&[2][..], &token].concat()).await?;
     let mut head = [0; 9];
     timeout(IDLE, input.read_exact(&mut head)).await??;
-    ensure!(head[0] == 1 && head[1..] == size.to_be_bytes());
+    ensure!(head[0] == 1 && head[1..] == wire.to_be_bytes());
     let part = to.map(|p| {
         let mut name = p.as_os_str().to_owned();
         name.push(".part");
@@ -472,19 +508,43 @@ async fn download(
         None => None,
     };
     let result = async {
-        let mut got = 0;
-        while got < size {
+        let (mut got, mut done) = (0, 0);
+        let mut held = Vec::new();
+        while got < wire {
             let part = timeout(IDLE, input.read_chunk(CHUNK, true))
                 .await??
                 .context("short")?;
             got += part.bytes.len() as u64;
-            ensure!(got <= size, "too long");
-            match &mut file {
-                Some(f) => f.write_all(&part.bytes).await?,
-                None => t.data.lock().unwrap().extend_from_slice(&part.bytes),
+            ensure!(got <= wire, "too long");
+            held.extend_from_slice(&part.bytes);
+            // Nothing is kept that was not checked before.
+            loop {
+                let last = got == wire && held.len() <= PIECE + TAG;
+                let n = match &open {
+                    None => held.len(),
+                    Some(_) if last => held.len(),
+                    Some(_) => PIECE + TAG,
+                };
+                if n == 0 || held.len() < n {
+                    break;
+                }
+                let piece: Vec<u8> = held.drain(..n).collect();
+                let plain = match &mut open {
+                    Some(o) => o.piece(&piece, last)?,
+                    None => piece,
+                };
+                done += plain.len() as u64;
+                match &mut file {
+                    Some(f) => f.write_all(&plain).await?,
+                    None => t.data.lock().unwrap().extend_from_slice(&plain),
+                }
+                if last {
+                    break;
+                }
             }
-            ensure!(t.step(got), "cancelled");
+            ensure!(t.step(done), "cancelled");
         }
+        ensure!(done == size, "size");
         if let Some(f) = &mut file {
             f.flush().await?;
         }
@@ -537,7 +597,7 @@ fn space_is_shared_and_limited() {
         files: Mutex::default(),
     };
     let file = |uid, size| Entry::new("a".into(), size, 1, uid, 1, (0, 0));
-    assert!(s.offer(file(1, 101)).is_err());
+    assert!(s.offer(file(1, media::sealed_size(100) + 1)).is_err());
     assert!(s.offer(file(1, 100)).is_ok() && s.offer(file(1, 100)).is_ok());
     // A quarter of the space per person.
     assert!(s.offer(file(1, 100)).is_err());

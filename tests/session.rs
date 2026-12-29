@@ -9,6 +9,7 @@ use wyrmchime::net::{
     files::{Job, Token, Transfer},
     Network,
 };
+use wyrmchime_e2e::{media, Engine, Event, Payload, VOICE};
 struct Server {
     child: Child,
     path: PathBuf,
@@ -115,6 +116,20 @@ impl Peer {
             }
         }
     }
+    /// The server cannot tell sealed content from any other, so here it is
+    /// plain: own count, length, message, and the page for the history.
+    fn chat(&self, text: &str) {
+        let n = (text.len() as u32).to_be_bytes();
+        let t = text.as_bytes();
+        self.send(4, &[&[0, 0, 0, 1][..], &n, t, b"page:", t].concat())
+    }
+    fn private(&self, to: u8, text: &str) {
+        self.send(15, &[&[to, 0, 0, 0, 1][..], text.as_bytes()].concat())
+    }
+    /// Voice as long as sealed voice has to be at least.
+    fn voice(&self, head: &[u8], sound: &[u8]) {
+        self.send(2, &[head, sound, &[0; 24]].concat())
+    }
     /// Sends a picture as the app does: room, medium, key frame, number.
     fn picture(&self, room: u8, media: u8, key: bool, seq: u8, data: &[u8]) {
         let head = [12, room, media, key as u8, 0, seq];
@@ -133,9 +148,9 @@ impl Peer {
         }
     }
     /// Asks to send a file. Without a token the server refused.
-    fn offer(&mut self, to: u8, size: u64, name: &str) -> Option<Token> {
-        let head = [&[7, to][..], &size.to_be_bytes()].concat();
-        self.send(24, &[&head[..], name.as_bytes()].concat());
+    fn offer(&mut self, size: u64) -> Option<Token> {
+        let sealed = media::sealed_size(size);
+        self.send(24, &[&[7][..], &sealed.to_be_bytes()].concat());
         let d = self.get(24, "");
         assert_eq!(d[0], 7);
         d[1..].try_into().ok()
@@ -185,11 +200,11 @@ fn live_server() {
         away.get(3, "Mira");
         away.send(3, b"\x02Max");
         away.get(3, "Max");
-        a.send(4, b"Hallo");
+        a.chat("Hallo");
         b.get(4, "Hallo");
         c.get(4, "Hallo");
         away.absent(4);
-        a.send(15, &[b_slot, b'D', b'M']);
+        a.private(b_slot, "DM");
         b.get(15, "DM");
         c.absent(15);
         a.send(11, &[1]);
@@ -205,15 +220,15 @@ fn live_server() {
         c.absent(12);
         away.absent(12);
         b.command("stumm 3", "stumm");
-        c.send(2, &[1, 0, 1, 55]);
+        c.voice(&[1, 0, 1], &[55]);
         a.absent(2);
         b.command("sprechen 3", "Gast");
-        c.send(2, &[1, 0, 2, 55]);
+        c.voice(&[1, 0, 2], &[55]);
         assert_eq!(a.get(2, "")[4], 55);
         away.absent(2);
         c.absent(2);
         b.command("chatstop 3", "Chat gesperrt");
-        c.send(4, b"nein");
+        c.chat("nein");
         c.get(8, "Chat gesperrt.");
         b.command("ruhezone 3", "keinen Zugang");
         a.command("mitglied 3", "Mitglied");
@@ -271,7 +286,7 @@ fn only_the_sharer_can_end_a_share() {
     // Nothing is shared yet, so there is nothing to consent to.
     b.send(14, &[1]);
     // Separate connections have no common order: wait until it was handled.
-    b.send(4, b"da");
+    b.chat("da");
     a.get(4, "da");
     a.send(11, &[1]);
     while a.get(11, "") != [slot, 0] {}
@@ -301,29 +316,28 @@ fn whispers_reach_one_person_and_the_server_rolls_the_dice() {
     }
     // Everybody is in the room as soon as everybody hears this.
     thread::sleep(Duration::from_millis(300));
-    let voice = [&[1 | 128, to, 0, 1][..], b"psst"].concat();
     for _ in 0..5 {
-        a.send(2, &voice);
+        a.voice(&[1 | 128, to, 0, 1], b"psst");
     }
     let got = b.get(2, "psst");
     assert_eq!(got[..2], [from, 1 | 128]);
     c.absent(2);
     // Nobody can whisper to a place that does not exist.
-    a.send(2, &[&[1 | 128, 255, 0, 2][..], b"psst"].concat());
+    a.voice(&[1 | 128, 255, 0, 2], b"psst");
     a.send(2, &[1 | 128, to]);
 
-    a.send(4, b"/w 2w6+3");
-    let got = c.get(4, "2w6 + 3");
+    a.send(42, b"\x00/w 2w6+3");
+    let got = c.get(42, "2w6 + 3");
     let start = got.windows(4).position(|w| w == b"\x022w6").unwrap();
     let text = std::str::from_utf8(&got[start..]).unwrap();
     let roll = wyrmchime::dice::read(text).unwrap();
     assert!((5..=15).contains(&roll.total.parse::<i32>().unwrap()));
-    a.send(4, b"/w 2w");
+    a.send(42, b"\x00/w 2w");
     a.get(8, "So geht ein Wurf");
-    // A forged result is refused, because the sign cannot be sent.
-    a.send(4, "\u{2}1w20\u{2}20\u{2}20".as_bytes());
-    a.send(4, b"danach");
-    assert!(c.get(4, "").ends_with(b"danach"));
+    // A roll for one person.
+    a.send(42, &[&[to][..], b"/w 1w20"].concat());
+    assert_eq!(b.get(42, "1w20")[..2], [from, to]);
+    c.absent(42);
     drop((a, b, c, s));
     let _ = std::fs::remove_dir_all(path);
 }
@@ -364,7 +378,7 @@ fn misleading_names_are_refused_and_nobody_joins_twice() {
     assert_eq!(other.get(5, "")[0], old);
     let new = other.get(3, "Mira")[0];
     assert_ne!(new, own);
-    again.send(4, b"noch da");
+    again.chat("noch da");
     other.get(4, "noch da");
     drop((a, again, other, s));
     let _ = std::fs::remove_dir_all(path);
@@ -382,10 +396,10 @@ fn lobby_is_for_text_only() {
     b.send(3, b"\x21Mira");
     while a.get(3, "Mira")[0] == own {}
     // Both are in the lobby and can write to each other.
-    b.send(4, b"hallo");
+    b.chat("hallo");
     a.get(4, "hallo");
     // Neither voice nor pictures nor a transcript.
-    b.send(2, &[33, 0, 1, 9, 9, 9, 9]);
+    b.voice(&[33, 0, 1], &[9]);
     a.absent(2);
     b.send(20, &[1]);
     b.get(8, "nur Chat");
@@ -398,7 +412,7 @@ fn lobby_is_for_text_only() {
     while b.get(3, "Mira")[1] != 1 {}
     while a.get(3, "Mira")[1] != 1 {}
     thread::sleep(Duration::from_millis(100));
-    b.send(2, &[1, 0, 1, 9, 9, 9, 9]);
+    b.voice(&[1, 0, 1], &[9]);
     a.get(2, "");
     drop((a, b, s));
     let _ = std::fs::remove_dir_all(path);
@@ -538,68 +552,76 @@ fn cameras_reach_only_who_wants_them() {
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]
-fn files_reach_only_their_recipients() {
+fn files_are_sealed_and_only_the_sender_hears_of_them() {
     let (s, path) = temporary("files");
     let mut a = s.connect("a");
-    let slot = a.get(3, "Mira")[0];
+    a.get(3, "Mira");
     a.send(6, s.code.as_ref().unwrap().as_bytes());
     a.get(8, "Inhaber");
     let mut b = s.connect("b");
     let b_slot = b.get(3, "Mira")[0];
-    let mut c = s.connect("c");
-    c.get(3, "Mira");
     let data: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
     let file = path.join("quelle.bin");
     std::fs::write(&file, &data).unwrap();
     let size = data.len() as u64;
+    let key = media::key(&[5; 32]).unwrap();
+    let up = |file: &PathBuf| Job::Upload(file.clone(), key.clone());
 
-    // To the room. The name cannot lead out of a folder.
-    let token = a.offer(0, size, "../../a/b\\Karte.png").unwrap();
+    let token = a.offer(size).unwrap();
+    assert!(a.run(token, size, up(&file)).finished());
+    let d = a.get(25, "");
+    assert_eq!(d[..16], token);
+    assert_eq!(d[16..24], media::sealed_size(size).to_be_bytes());
+    // The others hear of it from the sender, in a sealed message.
     b.absent(25);
-    assert!(a.run(token, size, Job::Upload(file.clone())).finished());
-    for p in [&mut b, &mut c] {
-        let d = p.get(25, "Karte.png");
-        assert_eq!(d[..2], [slot, 0]);
-        assert_eq!(d[6..22], token);
-        assert_eq!(d[22..30], size.to_be_bytes());
-        assert_eq!(&d[30..], b"Karte.png");
+    // Nothing of the content lies on the server.
+    let mut stored = 0;
+    let mut dirs = vec![path.clone()];
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(d).unwrap().flatten() {
+            let f = f.path();
+            if f.is_dir() {
+                dirs.push(f);
+            } else if f != file {
+                let all = std::fs::read(&f).unwrap();
+                stored += (all.len() as u64 == media::sealed_size(size)) as u32;
+                assert!(!all.windows(64).any(|w| w == &data[..64]), "{f:?}");
+            }
+        }
     }
-    let t = b.run(token, size, Job::Download(None));
+    assert_eq!(stored, 1);
+    let t = b.run(token, size, Job::Download(None, Some(key.clone())));
     assert!(t.finished() && *t.data.lock().unwrap() == data);
     let to = path.join("ziel.bin");
-    assert!(c
-        .run(token, size, Job::Download(Some(to.clone())))
-        .finished());
+    let load = |key: &media::Key| Job::Download(Some(to.clone()), Some(key.clone()));
+    assert!(b.run(token, size, load(&key)).finished());
     assert!(std::fs::read(&to).unwrap() == data);
+    // Another key opens nothing and leaves nothing behind.
+    std::fs::remove_file(&to).unwrap();
+    let wrong = media::key(&[6; 32]).unwrap();
+    assert!(!b.run(token, size, load(&wrong)).finished());
+    assert!(!to.exists());
     // The same token cannot be filled a second time, unknown ones lead nowhere.
-    assert!(!b.run(token, size, Job::Upload(file.clone())).finished());
-    assert!(!b.run([9; 16], size, Job::Download(None)).finished());
-
-    // To one person.
-    a.get(25, "Karte.png");
-    let token = a.offer(b_slot, size, "geheim.txt").unwrap();
-    assert!(a.run(token, size, Job::Upload(file.clone())).finished());
-    b.get(25, "geheim.txt");
-    a.get(25, "geheim.txt");
-    c.absent(25);
+    assert!(!b.run(token, size, up(&file)).finished());
+    assert!(!b.run([9; 16], size, load(&key)).finished());
 
     // Too large, empty, more or less than announced, blocked.
-    let head = [&[7, 0][..], &1_000_001u64.to_be_bytes(), b"x"].concat();
-    a.send(24, &head);
+    a.send(24, &[&[7][..], &2_000_001u64.to_be_bytes()].concat());
     a.get(8, "zu groß");
     assert_eq!(a.get(24, ""), [7]);
-    assert_eq!(a.offer(0, 0, "x"), None);
-    let token = a.offer(0, size + 1, "x").unwrap();
-    assert!(!a.run(token, size + 1, Job::Upload(file.clone())).finished());
-    b.absent(25);
+    a.send(24, &[&[7][..], &[0; 8]].concat());
+    assert_eq!(a.get(24, ""), [7]);
+    let token = a.offer(size + 1).unwrap();
+    assert!(!a.run(token, size + 1, up(&file)).finished());
+    a.absent(25);
     a.command(&format!("chatstop {b_slot}"), "");
     b.get(8, "");
-    assert_eq!(b.offer(0, 10, "x"), None);
-    drop((a, b, c, s));
+    assert_eq!(b.offer(10), None);
+    drop((a, b, s));
     let _ = std::fs::remove_dir_all(path);
 }
 #[test]
-fn reactions_and_effects_stay_with_the_readers() {
+fn effects_are_limited_and_can_be_forbidden() {
     let (s, path) = temporary("react");
     let mut a = s.connect("a");
     let slot = a.get(3, "Mira")[0];
@@ -610,31 +632,6 @@ fn reactions_and_effects_stay_with_the_readers() {
     let b_slot = b.get(3, "Mira")[0];
     let mut c = s.connect("c");
     c.get(3, "Mira");
-    let react = |p: &Peer, id: &[u8], e: &str| p.send(27, &[id, e.as_bytes()].concat());
-    a.send(4, "Hallo".as_bytes());
-    let id = b.get(4, "Hallo")[1..5].to_vec();
-    react(&b, &id, "🎉");
-    for p in [&mut a, &mut b, &mut c] {
-        let d = p.get(27, "🎉");
-        assert_eq!(d[..4], id[..]);
-        let all: Vec<(String, Vec<i64>)> = serde_json::from_slice(&d[4..]).unwrap();
-        assert_eq!((all.len(), all[0].1.len()), (1, 1));
-    }
-    // The same one again takes it back, text is no reaction.
-    react(&b, &id, "🎉");
-    assert_eq!(a.get(27, "")[4..], *b"[]");
-    react(&b, &id, "<b>");
-    react(&b, &[0xff; 4], "🎉");
-    a.absent(27);
-    // A private message is invisible for others, with a guessed number too.
-    a.send(15, &[&[b_slot][..], b"psst"].concat());
-    let id = b.get(15, "psst")[2..6].to_vec();
-    c.get(27, "[]");
-    react(&c, &id, "👍");
-    b.absent(27);
-    react(&b, &id, "👍");
-    a.get(27, "👍");
-    c.absent(27);
     // Effects, not all the time.
     a.send(28, &[1]);
     assert_eq!(b.get(28, ""), [slot, 1]);
@@ -645,9 +642,7 @@ fn reactions_and_effects_stay_with_the_readers() {
     assert_eq!(a.get(28, "🐉")[..2], [b_slot, 255]);
     a.command(&format!("chatstop {b_slot}"), "");
     b.get(8, "");
-    react(&b, &id, "🔥");
     b.send(28, &[1]);
-    a.absent(27);
     c.get(28, "🐉");
     c.absent(28);
     drop((a, b, c, s));
@@ -709,9 +704,15 @@ fn transcript_names_only_who_agreed() {
     for f in pcm.as_chunks::<960>().0 {
         packets.push(e.encode_vec(f, 400).unwrap());
     }
+    // Only the first one hands over a key. The second voice stays closed.
+    let key = media::key(&[3; 32]).unwrap();
+    a.send(23, &[&[1, 7][..], &key[..]].concat());
+    thread::sleep(Duration::from_millis(200));
     let begin = Instant::now();
     for (i, p) in packets.iter().enumerate() {
-        let voice = [&[1, (i >> 8) as u8, i as u8][..], p].concat();
+        let head = [1, (i >> 8) as u8, i as u8];
+        let sealed = media::seal(&key, 7, i as u64, &head, p).unwrap();
+        let voice = [&head[..], &sealed].concat();
         a.send(2, &voice);
         b.send(2, &voice);
         let next = begin + Duration::from_millis(20 * (i as u64 + 1));
@@ -742,52 +743,247 @@ fn a_room_remembers_what_was_written() {
     a.get(8, "Inhaber");
     let mut b = s.connect("b");
     let slot = b.get(3, "Mira")[0];
-    a.send(4, "Gruß <an> alle".as_bytes());
+    a.chat("Gruß <an> alle");
     let number = b.get(4, "alle")[1..5].to_vec();
-    a.send(15, &[&[slot][..], b"geheim"].concat());
+    a.private(slot, "geheim");
     b.get(15, "geheim");
-    b.send(27, &[&number[..], "👍".as_bytes()].concat());
-    a.get(27, "👍");
-    // Whoever comes later sees the room's messages, but nothing private.
+    a.send(42, b"\x00/w 1w20");
+    b.get(42, "1w20");
+    // Whoever comes later gets the room's pages, but nothing private.
     let mut c = s.connect("c");
-    let seen = String::from_utf8(c.get(32, "alle")).unwrap();
-    assert!(!seen.contains("geheim"), "{seen}");
-    c.get(27, "👍");
+    assert!(String::from_utf8_lossy(&c.get(32, "")).contains("1w20"));
+    let page = c.get(44, "");
+    assert_eq!(page[..4], number[..]);
+    assert_eq!(&page[4..], "page:Gruß <an> alle".as_bytes());
+    assert!(c.get(44, "").is_empty());
     // Other rooms have their own history.
     c.send(3, b"\x02Mira");
     c.absent(32);
-    // Long histories are cut to what fits, the newest stay.
-    let long = "x".repeat(1900);
-    for i in 0..24 {
-        a.send(4, format!("{i:02} {long}").as_bytes());
-        b.get(4, &format!("{i:02} x"));
+    for i in 0..12 {
+        a.chat(&format!("Zeile {i:02}"));
+        b.get(4, &format!("Zeile {i:02}"));
         thread::sleep(Duration::from_millis(75));
     }
     // The server shows a message first and stores it right after. Whoever
     // comes now is served after that.
     let mut d = s.connect("d");
-    d.get(32, "23 x");
+    d.get(44, "Zeile 11");
     drop((a, b, c, d, s));
     // It outlives a restart, and numbers go on.
     let s = Server::start(path.clone());
     let mut a = s.connect("a");
-    let all: Vec<(u32, i64, String, i64, String)> =
-        serde_json::from_slice(&a.get(32, "23 x")).unwrap();
-    assert!(all.len() > 10 && all.len() < 24);
-    assert!(all.windows(2).all(|m| m[0].0 < m[1].0));
-    a.send(4, b"danach");
+    let mut all = vec![];
+    loop {
+        let m = a.get(44, "");
+        if m.is_empty() {
+            break;
+        }
+        all.push(u32::from_be_bytes(m[..4].try_into().unwrap()))
+    }
+    assert_eq!(all.len(), 13);
+    assert!(all.windows(2).all(|m| m[0] < m[1]));
+    a.chat("danach");
     let next = u32::from_be_bytes(a.get(4, "danach")[1..5].try_into().unwrap());
-    assert!(next > all.last().unwrap().0);
+    assert!(next > *all.last().unwrap());
     // A deleted room takes its history along.
     a.send(18, &[1]);
     a.get(8, "gelöscht");
     a.send(17, b"\x00Taverne");
     a.get(13, "Taverne");
     thread::sleep(Duration::from_millis(200));
+    while a.0.poll().is_some() {}
     a.send(3, b"\x01Mira");
     while a.get(3, "Mira")[1] != 1 {}
-    a.absent(32);
+    assert!(a.get(44, "").is_empty());
     drop((a, s));
+    let _ = std::fs::remove_dir_all(path);
+}
+/// A member with real keys on a real connection.
+struct Member {
+    peer: Peer,
+    keys: Engine,
+    slot: u8,
+    uid: i64,
+    people: std::collections::HashMap<u8, i64>,
+    news: Vec<Event>,
+    voices: Vec<Vec<u8>>,
+}
+fn millis() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_millis() as u64
+}
+impl Member {
+    fn new(s: &Server, key: &str, memory: &str) -> Self {
+        let peer = s.connect(key);
+        let device = wyrmchime::net::identity::device(Some(s.path.join(key))).unwrap();
+        use ring::signature::KeyPair;
+        let keys = Engine::new(device.public_key().as_ref(), true, memory).unwrap();
+        let mut m = Member {
+            peer,
+            keys,
+            slot: 0,
+            uid: 0,
+            people: Default::default(),
+            news: vec![],
+            voices: vec![],
+        };
+        while m.slot == 0 {
+            m.step(&device);
+        }
+        m
+    }
+    fn step(&mut self, device: &ring::signature::Ed25519KeyPair) {
+        let now = millis();
+        while let Some(m) = self.peer.0.poll() {
+            let d = &m[2..];
+            match m[1] {
+                3 => {
+                    let p: serde_json::Value = serde_json::from_slice(&d[2..]).unwrap();
+                    let uid = p["uid"].as_i64().unwrap();
+                    if self.slot == 0 {
+                        (self.slot, self.uid) = (d[0], uid);
+                        let what = self.keys.introduce(uid, "Mira", now);
+                        self.keys.certify(device.sign(&what).as_ref()).unwrap();
+                        self.keys.enter(d[1], now);
+                    }
+                    self.people.insert(d[0], uid);
+                    self.keys
+                        .people(self.people.values().copied().collect(), now);
+                }
+                5 => {
+                    self.people.remove(&d[0]);
+                    self.keys
+                        .people(self.people.values().copied().collect(), now);
+                }
+                2 => {
+                    let uid = self.people[&d[0]];
+                    if let Ok(v) = self.keys.open(uid, VOICE, &d[1..4], &d[4..]) {
+                        self.voices.push(v)
+                    }
+                }
+                k @ (4 | 15 | 41 | 43 | 44) => self.keys.receive(k, d, now).unwrap(),
+                0 => panic!("{}", String::from_utf8_lossy(d)),
+                _ => (),
+            }
+        }
+        self.keys.tick(now).unwrap();
+        for m in self.keys.outbox() {
+            self.peer.0.send(1, m)
+        }
+        self.news.extend(self.keys.news())
+    }
+    fn texts(&self) -> Vec<String> {
+        let text = |e: &Event| match e {
+            Event::Message {
+                what: Payload::Text { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        };
+        self.news.iter().filter_map(text).collect()
+    }
+    fn say(&mut self, to: Option<(u8, i64)>, text: &str) {
+        let what = Payload::Text { text: text.into() };
+        let m = self.keys.say(what, to, millis()).unwrap();
+        self.peer.0.send(1, m)
+    }
+}
+#[test]
+fn members_talk_through_a_real_server_that_learns_nothing() {
+    let (s, path) = temporary("sealed");
+    let device = |k: &str| wyrmchime::net::identity::device(Some(path.join(k))).unwrap();
+    let mut all = vec![Member::new(&s, "a", ""), Member::new(&s, "b", "")];
+    all.push(Member::new(&s, "c", ""));
+    let keys: Vec<_> = ["a", "b", "c"].iter().map(|k| device(k)).collect();
+    let wait = |all: &mut Vec<Member>, done: &dyn Fn(&[Member]) -> bool, what: &str| {
+        let start = Instant::now();
+        while !done(all) {
+            assert!(start.elapsed() < Duration::from_secs(12), "{what}");
+            for (m, k) in all.iter_mut().zip(&keys) {
+                m.step(k)
+            }
+            thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let met = |all: &[Member]| {
+        all.iter().all(|m| {
+            m.keys.ready() && (all.iter()).all(|o| m.uid == o.uid || m.keys.number(o.uid).is_some())
+        })
+    };
+    wait(&mut all, &met, "keys");
+    // A moment for the packages of direct messages.
+    let start = Instant::now();
+    wait(
+        &mut all,
+        &|_| start.elapsed() > Duration::from_millis(900),
+        "",
+    );
+    assert_eq!(
+        all[0].keys.number(all[1].uid),
+        all[1].keys.number(all[0].uid)
+    );
+    all[0].say(None, "Losungswort Drachenei");
+    wait(
+        &mut all,
+        &|a| a.iter().all(|m| m.texts().len() == 1),
+        "room",
+    );
+    let to = (all[1].slot, all[1].uid);
+    all[0].say(Some(to), "Losungswort unter vier Augen");
+    wait(&mut all, &|a| a[1].texts().len() == 2, "private");
+    assert_eq!(all[2].texts(), ["Losungswort Drachenei"]);
+    for i in 0..5 {
+        let sealed = all[0].keys.voice.seal(&[1, 0, i], b"Losungswort").unwrap();
+        all[0].peer.send(2, &[&[1, 0, i][..], &sealed].concat());
+    }
+    wait(
+        &mut all,
+        &|a| {
+            a[1..]
+                .iter()
+                .all(|m| m.voices.iter().any(|v| v == b"Losungswort"))
+        },
+        "voice",
+    );
+    // Back later, on the same device: what was said is still readable.
+    let memory = all[1].keys.memory();
+    let gone = all.remove(1);
+    drop(gone);
+    let key_b = device("b");
+    all[0].say(None, "Losungswort verpasst");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        all[0].step(&keys[0]);
+        all[1].step(&keys[2]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    let mut b = Member::new(&s, "b", &memory);
+    let start = Instant::now();
+    while b.texts().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(12), "history");
+        b.step(&key_b);
+        all[0].step(&keys[0]);
+        all[1].step(&keys[2]);
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(b.texts(), ["Losungswort Drachenei", "Losungswort verpasst"]);
+    drop((all, b, s));
+    // Nothing readable was kept, not even in deleted pages of the database.
+    let mut files = 0;
+    let mut dirs = vec![path.clone()];
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(d).unwrap().flatten() {
+            if f.path().is_dir() {
+                dirs.push(f.path());
+                continue;
+            }
+            files += 1;
+            let data = std::fs::read(f.path()).unwrap();
+            let word = b"Losungswort";
+            assert!(!data.windows(word.len()).any(|w| w == word), "{f:?}");
+        }
+    }
+    assert!(files >= 3);
     let _ = std::fs::remove_dir_all(path);
 }
 type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
@@ -861,13 +1057,18 @@ fn browsers_come_in_with_a_link_and_leave_with_it() {
             .unwrap()
     };
     // Chat, voice and pictures go both ways.
-    say(&mut w, b"\x04vom Browser");
+    let text = "vom Browser";
+    let n = (text.len() as u32).to_be_bytes();
+    say(
+        &mut w,
+        &[&[4, 0, 0, 0, 1][..], &n, text.as_bytes(), b"page"].concat(),
+    );
     a.get(4, "vom Browser");
-    a.send(4, b"von der App");
+    a.chat("von der App");
     web_get(&mut w, 4, "von der App");
-    say(&mut w, &[2, 1, 0, 1, 9, 9]);
+    say(&mut w, &[&[2, 1, 0, 1, 9][..], &[0; 24]].concat());
     assert_eq!(a.get(2, "")[..5], [slot, 1, 0, 1, 9]);
-    a.send(2, &[1, 0, 1, 7, 7]);
+    a.voice(&[1, 0, 1], &[7]);
     assert_eq!(web_get(&mut w, 2, "")[..5], [owner, 1, 0, 1, 7]);
     a.send(11, &[1]);
     while web_get(&mut w, 11, "")[0] != owner {}
@@ -876,10 +1077,7 @@ fn browsers_come_in_with_a_link_and_leave_with_it() {
     a.picture(1, 0, true, 7, &[34; 20000]);
     assert_eq!(web_get(&mut w, 12, "")[..6], [owner, 1, 0, 1, 0, 7]);
     // Files, with the same rules.
-    say(
-        &mut w,
-        &[&[24, 5, 0][..], &3u64.to_be_bytes(), b"a.txt"].concat(),
-    );
+    say(&mut w, &[&[24, 5][..], &3u64.to_be_bytes()].concat());
     let token = web_get(&mut w, 24, "")[1..].to_vec();
     let url = format!("http://{web}/datei/{}", hex::encode(&token));
     let origin = format!("http://{web}");
@@ -889,7 +1087,7 @@ fn browsers_come_in_with_a_link_and_leave_with_it() {
         .header("origin", &origin)
         .send(&b"abc"[..])
         .unwrap();
-    a.get(25, "a.txt");
+    assert_eq!(web_get(&mut w, 25, "")[..16], token);
     let mut got = ureq::get(&url).call().unwrap();
     assert_eq!(got.headers()["content-disposition"], "attachment");
     assert_eq!(got.body_mut().read_to_vec().unwrap(), b"abc");
@@ -916,7 +1114,7 @@ fn browsers_come_in_with_a_link_and_leave_with_it() {
     assert!(over.contains("widerrufen"), "{over}");
     assert!(browse(&web, &key(1), &link).is_err());
     assert!(browse(&web, &key(3), &link).is_err());
-    a.send(4, b"noch da?");
+    a.chat("noch da?");
     web_get(&mut member, 4, "noch da?");
     drop((a, member, s));
     let _ = std::fs::remove_dir_all(path);
@@ -950,7 +1148,7 @@ fn backups_restore_the_server_and_deeds_are_noted() {
     let d = a.get(36, "");
     let size = u64::from_be_bytes(d[16..].try_into().unwrap());
     let packed = path.join("kopie.wcb");
-    let job = Job::Download(Some(packed.clone()));
+    let job = Job::Download(Some(packed.clone()), None);
     assert!(a.run(d[..16].try_into().unwrap(), size, job).finished());
     // The daily copy lies beside the originals.
     let days = path.join("test.wc.sicherungen");
@@ -1002,17 +1200,14 @@ fn bound_chat_checks_room_and_recipient() {
         .uid;
     let packet =
         |room: u8, target: i64, data: &[u8]| [&[room][..], &target.to_be_bytes(), data].concat();
-    a.send(40, &packet(2, 0, b"\x04wrong"));
+    a.send(40, &packet(2, 0, b"\x04\0\0\0\x01\0\0\0\x01xx"));
     a.get(8, "abgebrochen");
-    a.send(40, &packet(1, uid + 1, &[15, slot, b'x']));
+    a.send(40, &packet(1, uid + 1, &[15, slot, 0, 0, 0, 1, b'x', b'x']));
     a.get(8, "abgebrochen");
-    a.send(40, &packet(2, 0, &[24, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'x']));
-    assert_eq!(a.get(24, ""), [3]);
-    a.get(8, "abgebrochen");
-    a.send(40, &packet(1, uid, &[15, slot, b'y']));
-    assert_eq!(b.get(15, "")[6..], [b'y']);
-    a.send(40, &packet(1, 0, b"\x04ok"));
-    assert_eq!(&b.get(4, "")[5..], b"ok");
+    a.send(40, &packet(1, uid, &[15, slot, 0, 0, 0, 1, b'y', b'y']));
+    assert_eq!(b.get(15, "")[6..], [0, 0, 0, 1, b'y', b'y']);
+    a.send(40, &packet(1, 0, b"\x04\0\0\0\x01\0\0\0\x02okpage"));
+    assert_eq!(&b.get(4, "")[5..], b"\0\0\0\x01ok");
     drop((a, b, s));
     let _ = std::fs::remove_dir_all(path);
 }

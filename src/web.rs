@@ -49,13 +49,14 @@ pub struct Gif {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Found {
-    Card(u32, Card),
+    /// Slot and identity of who asked, their number for it.
+    Card(u8, i64, u32, Card),
     Gifs(u8, i64, Vec<Gif>),
     /// Nothing came of it, and this person waits for an answer.
     Failed(u8, i64),
 }
 pub enum Task {
-    Page(u32, String),
+    Page(u8, i64, u32, String),
     Search(u8, i64, String),
     /// Sends the GIF with this number from an earlier search.
     Gif(String, Entry),
@@ -167,7 +168,7 @@ impl Worker {
     }
     fn work(&self, task: Task) -> Option<Vec<u8>> {
         let found = match task {
-            Task::Page(id, url) => Found::Card(id, self.card(&url)?),
+            Task::Page(slot, uid, n, url) => Found::Card(slot, uid, n, self.card(&url)?),
             Task::Search(slot, uid, query) => match self.search(&query) {
                 Ok(list) => Found::Gifs(slot, uid, list),
                 Err(_) => Found::Failed(slot, uid),

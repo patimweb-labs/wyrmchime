@@ -13,9 +13,10 @@ tokio = {version="1",features=["rt-multi-thread","macros","time","sync","io-util
 anyhow = "1"
 bytes = "1"
 getrandom = "0.2"
+wyrmchime-e2e={path="crates/e2e",default-features=false}
 subtle = "2"
 ring="0.17"
-rusqlite={version="0.44",features=["bundled"]}
+rusqlite={version="0.41",features=["bundled"]}
 hex="0.4"
 ureq="3"
 axum={version="0.8",default-features=false,features=["http1","tokio","ws"]}
@@ -69,17 +70,23 @@ objc2={version="0.6",optional=true}
 objc2-app-kit={version="0.3",features=["NSApplication","NSResponder","NSRunningApplication"],optional=true}
 
 [dev-dependencies]
+wyrmchime-e2e={path="crates/e2e"}
 tungstenite="0.29"
 
 [features]
 default=["desktop","transcript"]
 # Speech recognition on the server; the model is loaded on first start.
 transcript=["dep:sherpa-onnx","dep:opus"]
-desktop=["dep:semver","dep:ksni","dep:tray-icon","dep:windows-registry","dep:objc2","dep:objc2-app-kit","dep:libc","dep:windows","dep:objc2-video-toolbox","dep:objc2-core-media","dep:objc2-core-video","dep:objc2-core-foundation","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
+desktop=["wyrmchime-e2e/engine","dep:semver","dep:ksni","dep:tray-icon","dep:windows-registry","dep:objc2","dep:objc2-app-kit","dep:libc","dep:windows","dep:objc2-video-toolbox","dep:objc2-core-media","dep:objc2-core-video","dep:objc2-core-foundation","dep:crossbeam-channel","dep:jiff","dep:notify-rust","dep:sys-locale","dep:eframe","dep:epaint","dep:rfd","dep:aec3","dep:sdl2","dep:opus","dep:image","dep:ashpd","dep:xcap","dep:nokhwa","dep:openh264","dep:openh264-sys2","dep:fast_image_resize","dep:ort","dep:sherpa-onnx","dep:re_mp4","dep:symphonia","dep:symphonia-core","dep:symphonia-codec-aac"]
 
 # Audio, video and the person model are unusable without optimisation.
 [profile.dev.package."*"]
 opt-level=3
+[profile.dev.package.wyrmchime-e2e]
+opt-level=2
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource="3.0"
+
+[workspace]
+members=["crates/e2e"]

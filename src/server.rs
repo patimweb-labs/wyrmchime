@@ -5,8 +5,12 @@ use crate::web::{self, Found, Task, Web};
 use anyhow::{bail, Result};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
+use wyrmchime_e2e::{
+    media::{self, Key},
+    order::{cut, Answer, Parts, Room as Order},
+};
 
 pub const ROOMS: [&str; 3] = ["Taverne", "Spielrunde", "Ratssaal"];
 /// Where everybody arrives: text only, nobody hears or sees anybody.
@@ -112,6 +116,11 @@ struct Peer {
     person: Person,
     room: u8,
     controls: u16,
+    /// Messages about keys. They come in bursts when somebody joins.
+    relays: u16,
+    parts: Parts,
+    /// Keys of the own voice, handed over for the transcript only.
+    heard: Vec<(u8, Key)>,
     voices: u16,
     last_claim: Option<Instant>,
     last_link: Option<Instant>,
@@ -136,16 +145,9 @@ pub struct Guest {
     pub rights: i32,
     pub name: String,
 }
-/// A message that can still get reactions and a preview.
-struct Said {
-    id: u32,
-    room: u8,
-    from: i64,
-    /// Identity of the recipient, or 0 for the room.
-    to: i64,
-    reactions: Vec<(String, Vec<i64>)>,
-}
-const REMEMBERED: usize = 400;
+/// Longest sealed message with its copy for the history.
+const SEALED: usize = 16_000;
+const RELAYS: u16 = 100;
 /// Messages somebody gets to see on entering a room, and their size.
 const HISTORY: usize = 100;
 const HISTORY_SIZE: usize = 30_000;
@@ -157,8 +159,6 @@ pub(crate) fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |t| t.as_secs() as i64)
 }
-/// Different emoji on one message.
-const REACTIONS: usize = 12;
 /// Effects for the whole window: confetti, fireworks, hearts, sparkles,
 /// bubbles and meteors. 255 lets one emoji fly.
 pub const EFFECTS: u8 = 6;
@@ -179,7 +179,8 @@ fn soon(last: &mut Option<Instant>, wait: u64) -> bool {
 }
 struct Hub {
     web: Web,
-    said: VecDeque<Said>,
+    /// The order of commits per room. The keys stay with the members.
+    groups: HashMap<u8, Order>,
     number: u32,
     /// Days that room messages are kept, 0 for not at all.
     keep: i64,
@@ -264,7 +265,7 @@ pub fn run(addr: &str, file: &str) -> Result<()> {
         web: Web::from_env(move |m| {
             let _ = found.blocking_send(m);
         }),
-        said: VecDeque::new(),
+        groups: HashMap::new(),
         // Continues after a restart, so no number is given twice.
         number: now() as u32,
         keep,
@@ -503,30 +504,9 @@ impl Hub {
             }
         }
     }
-    fn remember(&mut self, room: u8, from: i64, to: i64) -> [u8; 4] {
+    fn count(&mut self) -> [u8; 4] {
         self.number = self.number.wrapping_add(1);
-        if self.said.len() >= REMEMBERED {
-            self.said.pop_front();
-        }
-        self.said.push_back(Said {
-            id: self.number,
-            room,
-            from,
-            to,
-            reactions: vec![],
-        });
         self.number.to_be_bytes()
-    }
-    /// The text itself, or what the dice say if it asks for them.
-    fn rolled(&self, id: usize, text: &str) -> Option<String> {
-        match crate::dice::roll(text) {
-            None => Some(text.to_owned()),
-            Some(Ok(result)) => Some(result),
-            Some(Err(())) => {
-                self.notice(id, "So geht ein Wurf: /w 2w20+5");
-                None
-            }
-        }
     }
     fn expire(&mut self) {
         self.expired = Instant::now();
@@ -534,7 +514,7 @@ impl Hub {
             eprintln!("Verlauf: {e}")
         }
     }
-    /// Keeps a message to the room for those who come later.
+    /// Keeps a roll of the dice, which the server knows anyway.
     fn keep(&mut self, room: u8, number: [u8; 4], who: &Person, text: String) {
         if self.keep == 0 {
             return;
@@ -549,47 +529,63 @@ impl Hub {
         }
     }
     fn history(&self, id: usize, room: u8) {
-        if self.keep == 0 {
+        if self.keep != 0 {
+            let since = now() - self.keep * DAY;
+            // Rolls, and what was written before messages were sealed.
+            let open = identity::chat_read(room, since, HISTORY, HISTORY_SIZE).unwrap_or_default();
+            if !open.is_empty() {
+                let list = serde_json::to_vec(&open).unwrap_or_default();
+                self.send(id, [&[32][..], &list].concat());
+            }
+            for (n, data) in identity::sealed_read(room, since, HISTORY).unwrap_or_default() {
+                self.send(id, [&[44][..], &n.to_be_bytes(), &data].concat())
+            }
+        }
+        self.send(id, vec![44])
+    }
+    /// Keys and commits: order them, pass them on, understand nothing.
+    fn relay(&mut self, id: usize, kind: u8, d: &[u8]) {
+        let p = &mut self.peers[id];
+        p.relays = p.relays.saturating_add(1);
+        let room = p.room;
+        if p.relays > RELAYS || room == 0 {
             return;
         }
-        let since = now() - self.keep * DAY;
-        let Ok(all) = identity::chat_read(room, since, HISTORY, HISTORY_SIZE) else {
+        if kind == 43 {
+            let Some((&to, m)) = d.split_first().filter(|m| !m.1.is_empty()) else {
+                return;
+            };
+            let m = [&[43, id as u8][..], m].concat();
+            for (j, t) in self.peers.iter().enumerate() {
+                let inside = || self.groups.get(&room).is_some_and(|g| g.inside(j as u8));
+                if j != id && t.room == room && (to == 0 && inside() || to as usize == j) {
+                    self.send(j, m.clone())
+                }
+            }
+            return;
+        }
+        let Ok(Some(all)) = p.parts.add(d) else {
             return;
         };
-        if all.is_empty() {
-            return;
-        }
-        let list = serde_json::to_vec(&all).unwrap_or_default();
-        self.send(id, [&[32][..], &list].concat());
-        for m in &self.said {
-            if m.to == 0 && !m.reactions.is_empty() && all.iter().any(|w| w.0 == m.id) {
-                let mut out = vec![27];
-                out.extend(m.id.to_be_bytes());
-                out.extend(serde_json::to_vec(&m.reactions).unwrap_or_default());
-                self.send(id, out)
+        let group = self.groups.entry(room).or_default();
+        match group.take(id as u8, &all) {
+            Answer::Back(m) => {
+                for part in cut(41, &m) {
+                    self.send(id, part)
+                }
             }
-        }
-    }
-    /// Those who could read the message and still are in the room.
-    fn readers(&self, m: &Said) -> Vec<usize> {
-        let mut out = vec![];
-        for (j, t) in self.peers.iter().enumerate() {
-            let uid = t.person.uid;
-            if t.room == m.room && (m.to == 0 || uid == m.to || uid == m.from) {
-                out.push(j)
+            Answer::Pass(m) => {
+                let inside: Vec<_> = (1..65).filter(|j| group.inside(*j as u8)).collect();
+                for part in cut(41, &m) {
+                    for j in &inside {
+                        if *j != id && self.peers[*j].room == room {
+                            self.send(*j, part.clone())
+                        }
+                    }
+                }
+                self.send(id, vec![41, 0, 1, 3])
             }
-        }
-        out
-    }
-    /// A link in a message gets a preview, but not from people who flood.
-    fn preview(&mut self, id: usize, number: [u8; 4], text: &str) {
-        if !self.web.previews {
-            return;
-        }
-        if let Some(url) = web::first_link(text) {
-            if !soon(&mut self.peers[id].last_page, 1500) {
-                self.web.ask(Task::Page(u32::from_be_bytes(number), url));
-            }
+            Answer::Nothing => (),
         }
     }
     fn found(&self, d: &[u8]) {
@@ -598,16 +594,12 @@ impl Hub {
         };
         let here = |slot: u8, uid: i64| self.peers[slot as usize].person.uid == uid;
         match f {
-            Found::Card(number, card) => {
-                let Some(m) = self.said.iter().find(|m| m.id == number) else {
-                    return;
-                };
-                let mut out = vec![26];
-                out.extend(number.to_be_bytes());
-                out.extend(serde_json::to_vec(&card).unwrap_or_default());
-                for j in self.readers(m) {
-                    self.send(j, out.clone())
-                }
+            Found::Card(slot, uid, number, card) if here(slot, uid) => {
+                let card = serde_json::to_vec(&card).unwrap_or_default();
+                self.send(
+                    slot as usize,
+                    [&[26][..], &number.to_be_bytes(), &card].concat(),
+                )
             }
             Found::Gifs(slot, uid, list) if here(slot, uid) => {
                 let list = serde_json::to_vec(&list).unwrap_or_default();
@@ -620,41 +612,37 @@ impl Hub {
             _ => (),
         }
     }
-    /// An upload is complete: tell those it was meant for, if they still are
-    /// where they were and the sender may still write.
+    /// An upload is complete. Only the sender hears of it, and tells the
+    /// others in a sealed message what it is and how to open it.
     fn deliver(&mut self, token: files::Token) {
         let Some(e) = files::get(&token) else { return };
-        let same = |slot: u8, uid: i64| {
-            let p = &self.peers[slot as usize];
-            p.person.uid == uid && p.room == e.room
-        };
-        let silent = self.peers[e.slot as usize].person.rights & SILENT != 0;
-        if !same(e.slot, e.uid) || silent || e.to.0 != 0 && !same(e.to.0, e.to.1) {
+        let p = &self.peers[e.slot as usize];
+        if p.person.uid != e.uid || p.room != e.room || p.person.rights & SILENT != 0 {
             files::remove(&token);
-            if self.peers[e.slot as usize].person.uid == e.uid {
+            if p.person.uid == e.uid {
                 self.notice(e.slot as usize, "Die Datei wurde nicht zugestellt.");
             }
             return;
         }
-        let number = self.remember(e.room, e.uid, e.to.1);
-        let mut m = vec![25, e.slot, e.to.0];
-        m.extend(number);
-        m.extend(token);
-        m.extend(e.size.to_be_bytes());
-        m.extend(e.name.as_bytes());
-        for (j, t) in self.peers.iter().enumerate() {
-            let meant = e.to.0 == 0 || j == e.to.0 as usize || j == e.slot as usize;
-            if t.room == e.room && meant {
-                self.send(j, m.clone())
-            }
-        }
+        let m = [&[25][..], &token, &e.size.to_be_bytes(), e.name.as_bytes()].concat();
+        self.send(e.slot as usize, m)
     }
     fn write_down(&self, id: usize, room: u8, d: &[u8]) {
         #[cfg(feature = "transcript")]
         if let Some(s) = &self.scribe {
-            let p = &self.peers[id].person;
-            if self.writing.contains(&room) && p.state & AGREES != 0 {
-                s.voice(id as u8, room, p.uid, &p.name, d)
+            let peer = &self.peers[id];
+            let p = &peer.person;
+            if !self.writing.contains(&room) || p.state & AGREES == 0 || d.len() < 2 {
+                return;
+            }
+            // Without the key of the speaker there is nothing to hear.
+            let Some((epoch, _)) = media::head(&d[2..]) else {
+                return;
+            };
+            let key = peer.heard.iter().rev().find(|k| k.0 == epoch);
+            let about = [room, d[0], d[1]];
+            if let Some(Ok(plain)) = key.map(|k| media::open(&k.1, &about, &d[2..])) {
+                s.voice(id as u8, room, p.uid, &p.name, &[&d[..2], &plain].concat())
             }
         }
         #[cfg(not(feature = "transcript"))]
@@ -677,6 +665,7 @@ impl Hub {
             if self.peers[j].room == room {
                 self.end_passage(j, false);
                 self.peers[j].person.state &= !AGREES;
+                self.peers[j].heard.clear();
                 self.announce(j)
             }
         }
@@ -752,9 +741,14 @@ impl Hub {
         // Changing rooms never takes a running camera along.
         // Consent to the transcript is given per room, too.
         self.peers[id].person.state &= !(CAMERA | AGREES);
+        self.peers[id].heard.clear();
+        self.peers[id].parts = Parts::default();
         self.end_passage(id, true);
         let shared = std::mem::take(&mut self.peers[id].sharing);
         let room = std::mem::take(&mut self.peers[id].room);
+        if let Some(g) = self.groups.get_mut(&room) {
+            g.leave(id as u8)
+        }
         if shared {
             // Watching is consent to one particular share.
             self.stop_watching(room);
@@ -874,6 +868,7 @@ impl Hub {
             self.reset = Instant::now();
             for p in &mut self.peers {
                 p.controls = 0;
+                p.relays = 0;
                 p.voices = 0;
             }
         }
@@ -916,7 +911,7 @@ impl Hub {
             let whisper = d.first().is_some_and(|r| r & WHISPER != 0);
             if matches!(room, 0 | LOBBY)
                 || acl & MUTE != 0
-                || !(4..=405).contains(&d.len())
+                || !(4 + media::OVERHEAD..=405 + media::OVERHEAD).contains(&d.len())
                 || d[0] & !WHISPER != room
                 || p.voices >= 75
             {
@@ -946,6 +941,10 @@ impl Hub {
             }
             return;
         }
+        if matches!(kind, 41 | 43) {
+            self.relay(id, kind, d);
+            return;
+        }
         p.controls = p.controls.saturating_add(1);
         if p.controls > 15 {
             return;
@@ -960,8 +959,7 @@ impl Hub {
             let payload = &d[10..];
             let to = match d[9] {
                 4 => 0,
-                15 | 31 => payload[0],
-                24 if payload.len() > 10 => payload[1],
+                15 | 42 => payload[0],
                 _ => return,
             };
             let valid = if to == 0 {
@@ -974,9 +972,6 @@ impl Hub {
                         .is_some_and(|peer| peer.room == room && peer.person.uid == uid)
             };
             if room == 0 || room != d[0] || !valid {
-                if d[9] == 24 {
-                    self.send(id, vec![24, payload[0]]);
-                }
                 self.notice(id, "Empfänger geändert. Versand abgebrochen.");
                 return;
             }
@@ -1008,31 +1003,71 @@ impl Hub {
                 self.join(id, d[0], false)
             }
             _ if room == 0 => (),
-            4 => {
+            // Count of the sender, length, sealed for the room, and once more
+            // for those who come later.
+            4 if d.len() > 12 && d.len() <= SEALED => {
                 if acl & SILENT != 0 {
                     self.notice(id, "Chat gesperrt.");
                     return;
                 }
-                let Some(s) = valid(d, TEXT) else { return };
-                if s.contains("WC-") && s.len() >= 51 {
-                    self.notice(id, "Bitte Admin-Code über Rechte einlösen.");
+                let n = u32::from_be_bytes(d[4..8].try_into().unwrap()) as usize;
+                if n == 0 || n >= d.len() - 8 {
                     return;
                 }
-                let Some(text) = self.rolled(id, s) else {
-                    return;
-                };
-                let number = self.remember(room, self.peers[id].person.uid, 0);
-                self.preview(id, number, &text);
-                let mut m = vec![4, id as u8];
-                m.extend(number);
-                m.extend(text.as_bytes());
+                let (message, page) = d[8..].split_at(n);
+                let number = self.count();
+                let m = [&[4, id as u8][..], &number, &d[..4], message].concat();
                 for (j, t) in self.peers.iter().enumerate() {
                     if t.room == room {
                         self.send(j, m.clone())
                     }
                 }
-                let who = self.peers[id].person.clone();
-                self.keep(room, number, &who, text)
+                if self.keep > 0 {
+                    if self.expired.elapsed() > Duration::from_secs(3600) {
+                        self.expire()
+                    }
+                    let n = u32::from_be_bytes(number);
+                    if let Err(e) = identity::sealed_save(n, room, now(), page) {
+                        eprintln!("Verlauf: {e}")
+                    }
+                }
+            }
+            // The server rolls, so nobody can cheat. It has to know the result.
+            42 if d.len() > 1 => {
+                if acl & SILENT != 0 {
+                    self.notice(id, "Chat gesperrt.");
+                    return;
+                }
+                let to = d[0] as usize;
+                if to >= 65 || to != 0 && self.peers[to].room != room {
+                    return;
+                }
+                let Some(Ok(text)) = valid(&d[1..], 200).and_then(crate::dice::roll) else {
+                    self.notice(id, "So geht ein Wurf: /w 2w20+5");
+                    return;
+                };
+                let number = self.count();
+                let m = [&[42, id as u8, to as u8][..], &number, text.as_bytes()].concat();
+                for (j, t) in self.peers.iter().enumerate() {
+                    if t.room == room && (to == 0 || j == to || j == id) {
+                        self.send(j, m.clone())
+                    }
+                }
+                if to == 0 {
+                    let who = self.peers[id].person.clone();
+                    self.keep(room, number, &who, text)
+                }
+            }
+            // The sender wants a preview and shows the server this one link.
+            26 if d.len() > 4 && self.web.previews && acl & SILENT == 0 => {
+                let n = u32::from_be_bytes(d[..4].try_into().unwrap());
+                let url = valid(&d[4..], TEXT).and_then(web::first_link);
+                if let Some(url) = url {
+                    if !soon(&mut p.last_page, 1500) {
+                        let uid = p.person.uid;
+                        self.web.ask(Task::Page(id as u8, uid, n, url));
+                    }
+                }
             }
             11 => {
                 let start = d == [1];
@@ -1067,65 +1102,21 @@ impl Hub {
                 }
                 self.screen_state(room)
             }
-            15 if d.len() >= 2 => {
+            // Recipient, count of the sender, sealed for this one person.
+            15 if d.len() > 6 && d.len() <= SEALED => {
                 if acl & SILENT != 0 {
                     self.notice(id, "Chat gesperrt.");
                     return;
                 }
                 let to = d[0] as usize;
-                let Some(text) = valid(&d[1..], TEXT) else {
-                    return;
-                };
-                if text.contains("WC-") && text.len() >= 51 {
-                    return;
-                }
                 if to == 0 || to >= 65 || self.peers[to].room != room {
                     return;
                 }
-                let Some(text) = self.rolled(id, text) else {
-                    return;
-                };
-                let (from, uid) = (self.peers[id].person.uid, self.peers[to].person.uid);
-                let number = self.remember(room, from, uid);
-                self.preview(id, number, &text);
-                let mut m = vec![15, id as u8, to as u8];
-                m.extend(number);
-                m.extend(text.as_bytes());
+                let number = self.count();
+                let m = [&[15, id as u8, to as u8][..], &number, &d[1..]].concat();
                 self.send(to, m.clone());
                 if to != id {
                     self.send(id, m)
-                }
-            }
-            // Reaction to a message, the same one again takes it back.
-            27 if d.len() > 4 && acl & SILENT == 0 => {
-                let number = u32::from_be_bytes(d[..4].try_into().unwrap());
-                let uid = p.person.uid;
-                let Some(emoji) = valid_emoji(&d[4..]) else {
-                    return;
-                };
-                let Some(at) = self.said.iter().position(|m| m.id == number) else {
-                    return;
-                };
-                if !self.readers(&self.said[at]).contains(&id) {
-                    return;
-                }
-                let all = &mut self.said[at].reactions;
-                if let Some((_, who)) = all.iter_mut().find(|r| r.0 == emoji) {
-                    if let Some(i) = who.iter().position(|u| *u == uid) {
-                        who.remove(i);
-                    } else if who.len() < 64 {
-                        // A message to the app has to stay below its limit.
-                        who.push(uid)
-                    }
-                } else if all.len() < REACTIONS {
-                    all.push((emoji.into(), vec![uid]))
-                }
-                all.retain(|r| !r.1.is_empty());
-                let mut m = vec![27];
-                m.extend(number.to_be_bytes());
-                m.extend(serde_json::to_vec(all).unwrap_or_default());
-                for j in self.readers(&self.said[at]) {
-                    self.send(j, m.clone())
                 }
             }
             28 if !d.is_empty() && acl & SILENT == 0 => {
@@ -1164,39 +1155,30 @@ impl Hub {
                 }
             }
             31 if d.len() > 1 && self.web.giphy() && acl & SILENT == 0 => {
-                let (to, uid) = (d[0], p.person.uid);
-                let known = to == 0
-                    || (to as usize) < 65
-                        && to as usize != id
-                        && self.peers[to as usize].room == room;
-                let Some(gif) = valid(&d[1..], 60).filter(|_| known) else {
+                let uid = p.person.uid;
+                let Some(gif) = valid(&d[1..], 60) else {
                     return;
                 };
-                let target = (to, self.peers[to as usize].person.uid);
-                if soon(&mut self.peers[id].last_search, 700) {
+                if soon(&mut p.last_search, 700) {
                     self.notice(id, "Bitte kurz warten.");
                     return;
                 }
-                let e = files::Entry::new(String::new(), 0, id as u8, uid, room, target);
+                let e = files::Entry::new(String::new(), 0, id as u8, uid, room, (0, 0));
                 self.web.ask(Task::Gif(gif.into(), e));
             }
-            // Asks for permission to send a file: number, recipient, size, name.
-            24 if d.len() > 10 => {
-                let (number, to) = (d[0], d[1]);
-                let size = u64::from_be_bytes(d[2..10].try_into().unwrap());
+            // Asks for permission to send a file: number and size. What it is
+            // and for whom stays between the members.
+            24 if d.len() == 9 => {
+                let number = d[0];
+                let size = u64::from_be_bytes(d[1..].try_into().unwrap());
                 let uid = p.person.uid;
-                let known = to == 0
-                    || (to as usize) < 65
-                        && to as usize != id
-                        && self.peers[to as usize].room == room;
                 let answer = if acl & SILENT != 0 {
                     Err("Chat gesperrt.".to_owned())
-                } else if !known || size == 0 {
+                } else if size == 0 {
                     Err("Die Datei wurde nicht zugestellt.".to_owned())
                 } else {
-                    let name = files::clean_name(&String::from_utf8_lossy(&d[10..]));
-                    let target = (to, self.peers[to as usize].person.uid);
-                    files::offer(files::Entry::new(name, size, id as u8, uid, room, target))
+                    let e = files::Entry::new(String::new(), size, id as u8, uid, room, (0, 0));
+                    files::offer(e)
                 };
                 match answer {
                     Ok(token) => self.send(id, [&[24, number][..], &token].concat()),
@@ -1325,16 +1307,27 @@ impl Hub {
                     self.writing.insert(room);
                     let name = self.rooms[&room].name.clone();
                     self.note(id, "Mitschrift gestartet", &name);
-                    self.peers[id].person.state |= AGREES;
-                    self.announce(id);
                 } else if !on {
                     self.stop_writing(room);
                     return;
                 }
                 self.show_transcript(room)
             }
+            // Consent, and with it the key of the own voice. It changes from
+            // time to time and is sent again then.
             23 => {
-                let on = d == [1] && self.writing.contains(&room);
+                let on = d.len() == 34 && d[0] == 1 && self.writing.contains(&room);
+                if on {
+                    if let Ok(k) = media::key(&d[2..]) {
+                        p.heard.retain(|h| h.0 != d[1]);
+                        p.heard.push((d[1], k));
+                        if p.heard.len() > 3 {
+                            p.heard.remove(0);
+                        }
+                    }
+                } else {
+                    p.heard.clear()
+                }
                 if on == (p.person.state & AGREES != 0) {
                     return;
                 }

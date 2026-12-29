@@ -187,7 +187,7 @@ impl App {
                 .color(look().dim),
         );
         if let Some(id) = sent {
-            let m = [&[31, self.dm][..], id.as_bytes()].concat();
+            let m = [&[31, 0][..], id.as_bytes()].concat();
             self.send_chat(m);
             Popup::close_all(ui.ctx());
         }
@@ -286,8 +286,7 @@ impl App {
         });
     }
     fn react(&self, id: u32, e: &str) {
-        let m = [&[27][..], &id.to_be_bytes(), e.as_bytes()].concat();
-        self.session.act(Action::Send(m))
+        self.session.act(Action::React(id, e.into()))
     }
     /// Offers a reaction while the pointer is on a message.
     pub fn react_button(&mut self, ui: &mut Ui, id: u32, area: Rect) {

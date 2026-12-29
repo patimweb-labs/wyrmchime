@@ -6,6 +6,7 @@ mod life;
 mod panels;
 mod profiles;
 mod react;
+mod sealed;
 mod session;
 mod shell;
 mod stage;

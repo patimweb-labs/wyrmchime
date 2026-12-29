@@ -263,7 +263,7 @@ impl Network {
         self.events.try_recv().ok()
     }
     pub fn send(&self, id: u8, data: Vec<u8>) {
-        if data.is_empty() || data.len() > FROM_SERVER {
+        if data.is_empty() || data.len() > LONG {
             return;
         }
         if let Some(Some(link)) = self.links.lock().unwrap().get(id as usize) {
@@ -296,10 +296,18 @@ impl Network {
     }
 }
 pub(crate) const LIMIT: usize = 8192;
-/// The list of rooms with everyone in them may be longer.
-const FROM_SERVER: usize = 4 * LIMIT;
+/// Lists of the server and sealed messages with their keys may be longer.
+pub(crate) const LONG: usize = 60_000;
+/// Longest message of this kind that a member may send.
+pub(crate) fn limit(kind: u8) -> usize {
+    if matches!(kind, 4 | 15 | 40 | 41 | 43) {
+        LONG
+    } else {
+        LIMIT
+    }
+}
 // A join announces up to 64 people at once, so the queue must hold more.
-pub(crate) const CONTROL_QUEUE: usize = 256;
+pub(crate) const CONTROL_QUEUE: usize = 512;
 // Handshakes in progress. Members already connected are not affected by them.
 const PENDING: usize = 64;
 const PENDING_PER_IP: usize = 16;
@@ -311,7 +319,7 @@ pub(crate) const FRAMES: u32 = 48;
 pub(crate) const MEDIA_RATE: f32 = 1_500_000.;
 pub(crate) const MEDIA_BURST: f32 = 2_000_000.;
 /// Changes with every incompatible message format.
-const PROTOCOL: &[u8] = b"wyrmchime/3";
+const PROTOCOL: &[u8] = b"wyrmchime/4";
 // No classical-only fallback. QUIC Initial protection is separate from application keys.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     let mut p = aws_lc_rs::default_provider();
@@ -668,16 +676,16 @@ async fn session(
     // Control waits (QUIC flow control slows the sender), media is dropped.
     let control = async {
         let mut budget = Budget::new(40., 20.);
-        let limit = if host { LIMIT } else { FROM_SERVER };
         loop {
             while host && !budget.take(1.) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let n = input.read_u16().await? as usize;
-            ensure!((1..=limit).contains(&n));
+            ensure!((1..=LONG).contains(&n));
             let mut msg = vec![id; n + 1];
             input.read_exact(&mut msg[1..]).await?;
             ensure!(msg[1] >= 3 && msg[1] != 12 && msg[1] != 255);
+            ensure!(!host || n <= limit(msg[1]));
             events.send(msg).await?;
         }
         #[allow(unreachable_code)]
