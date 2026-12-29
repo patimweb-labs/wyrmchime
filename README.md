@@ -27,6 +27,14 @@ Selbst gehosteter Sprach- und Videochat für die Spielrunde. Server und Desktopc
 
 **Updates** meldet die App selbst. Ein Klick auf „Jetzt aktualisieren“ lädt die neue Version, prüft ihre Signatur und installiert sie. Wer Wyrmchime schon hat, muss nichts neu installieren.
 
+**Echtheit prüfen.** Ab 0.6.0 hat jedes Release signierte Prüfsummen und einen Herkunftsnachweis. Er zeigt, dass GitHub die Datei aus dem öffentlichen Quelltext gebaut hat:
+
+```bash
+gh attestation verify Wyrmchime-Linux.deb --repo patimweb-labs/wyrmchime
+```
+
+`SHA256SUMS.sig` ist die Ed25519-Unterschrift unter `SHA256SUMS`, unser öffentlicher Schlüssel ist `e591fcc65af32d3aa5c766b6ecf0c37aaf4972c46d5a982ecda44207af1cb33f`.
+
 ## 0.6.0
 
 - **Ende-zu-Ende-Verschlüsselung** für alles, was gesagt, geschrieben, gezeigt und geschickt wird, in der App und im Browser. Der Server leitet nur weiter. Einzelheiten und Grenzen stehen unter [Sicherheit](#sicherheit).
