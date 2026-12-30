@@ -1,6 +1,6 @@
 [package]
 name = "wyrmchime-e2e"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Ende-zu-Ende-Verschlüsselung für Wyrmchime: MLS (RFC 9420) mit X-Wing"
 license = "GPL-3.0-only"

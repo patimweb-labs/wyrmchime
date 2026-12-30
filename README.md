@@ -35,6 +35,10 @@ gh attestation verify Wyrmchime-Linux.deb --repo patimweb-labs/wyrmchime
 
 `SHA256SUMS.sig` ist die Ed25519-Unterschrift unter `SHA256SUMS`, unser öffentlicher Schlüssel ist `e591fcc65af32d3aa5c766b6ecf0c37aaf4972c46d5a982ecda44207af1cb33f`.
 
+## 0.6.1
+
+- Schließt die Schwachstelle RUSTSEC-2026-0740 in der Bibliothek zbus, über die die App unter Linux mit dem Desktop spricht. Sonst ändert sich nichts, 0.6.0 und 0.6.1 verstehen sich.
+
 ## 0.6.0
 
 - **Ende-zu-Ende-Verschlüsselung** für alles, was gesagt, geschrieben, gezeigt und geschickt wird, in der App und im Browser. Der Server leitet nur weiter. Einzelheiten und Grenzen stehen unter [Sicherheit](#sicherheit).
